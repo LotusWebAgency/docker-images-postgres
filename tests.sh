@@ -155,6 +155,7 @@ contract() {
         docker run --rm --network none --label "$LABEL" --entrypoint id "$IMAGE" -u
     expect "metadata: vendor label" "Lotus Web Agency" docker image inspect "$IMAGE" -f '{{index .Config.Labels "org.opencontainers.image.vendor"}}'
     expect "metadata: kit-ref label equals kit/KIT_REF" "$(cat kit/KIT_REF)" docker image inspect "$IMAGE" -f '{{index .Config.Labels "com.lotuswebagency.kit-ref"}}'
+    expect "metadata: uarch label equals UARCH" "$UARCH" docker image inspect "$IMAGE" -f '{{index .Config.Labels "com.lotuswebagency.uarch"}}'
     # PGO=auto (the default): the server is profile-guided on amd64 and a plain build on arm64.
     local want="$PGO"
     if [ "$PGO" = auto ]; then

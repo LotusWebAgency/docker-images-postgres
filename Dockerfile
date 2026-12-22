@@ -243,12 +243,14 @@ RUN set -eux; \
 FROM ${WOLFI_IMAGE} AS runtime
 ARG WOLFI_IMAGE
 ARG PG_MAJOR
+ARG UARCH
 LABEL org.opencontainers.image.title="postgres" \
       org.opencontainers.image.description="PostgreSQL 19 built from Percona Server for PostgreSQL source on Wolfi, with pgvector, pg_cron, pg_tde, pg_stat_monitor, pgaudit, pg_repack, wal2json and contrib; a drop-in for the official postgres image." \
       org.opencontainers.image.vendor="Lotus Web Agency" \
       org.opencontainers.image.licenses="MIT AND PostgreSQL AND BSD-3-Clause AND Apache-2.0" \
       org.opencontainers.image.base.name="${WOLFI_IMAGE%%@*}" \
-      org.opencontainers.image.base.digest="${WOLFI_IMAGE##*@}"
+      org.opencontainers.image.base.digest="${WOLFI_IMAGE##*@}" \
+      com.lotuswebagency.uarch="${UARCH}"
 
 # The libraries come from the builder's runtime-dependencies. posix-libc-utils-bin has `locale`,
 # which initdb needs to import the libc collations into pg_collation (without it initdb warns "no
