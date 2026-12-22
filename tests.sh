@@ -1,0 +1,599 @@
+#!/usr/bin/env bash
+# Behavior tests for an already-built image; CI runs them before Trivy and publish.
+#
+#   IMAGE=<ref> ./tests.sh                full list (amd64)
+#   IMAGE=<ref> TESTS=smoke ./tests.sh    reduced list for the arm64 QEMU run: contract, init,
+#                                         pgvector and pg_trgm, the read-only run
+#   OFFICIAL_IMAGE=<ref>                  official image whose data directory the new image must
+#                                         start on (default postgres:19)
+#   UARCH=baseline|v3                     the build's microarchitecture level (default baseline):
+#                                         v3 images must carry the x86-64-v3 gate on amd64
+#   PGO=auto|on|off                       the build's PGO setting (default auto: the image must
+#                                         say on for amd64 and off for arm64)
+#
+# Containers run with --network none unless a test needs a non-loopback address (password checks:
+# the loopback is trust in pg_hba.conf, as in the official image). Clients run inside the container.
+# Containers and volumes carry a label and are removed on exit.
+# SQL with $$ quoting and jq-style literals are single-quoted on purpose.
+# shellcheck disable=SC2016
+set -euo pipefail
+cd "$(dirname "$0")"
+
+IMAGE="${IMAGE:?set IMAGE to the image under test}"
+OFFICIAL_IMAGE="${OFFICIAL_IMAGE:-postgres:19}"
+TESTS="${TESTS:-all}"
+case "$TESTS" in all | smoke) ;; *) echo "TESTS must be all or smoke" >&2; exit 2 ;; esac
+UARCH="${UARCH:-baseline}"
+case "$UARCH" in baseline | v3) ;; *) echo "UARCH must be baseline or v3" >&2; exit 2 ;; esac
+PGO="${PGO:-auto}"
+case "$PGO" in auto | on | off) ;; *) echo "PGO must be auto, on or off" >&2; exit 2 ;; esac
+# The versions the image must report are the Dockerfile's pins.
+PSP_VERSION="$(sed -n 's/^ARG PSP_VERSION=//p' Dockerfile)"
+for pin in PGVECTOR PG_TDE PG_STAT_MONITOR PGAUDIT PG_REPACK WAL2JSON; do
+    v="$(sed -n "s/^ARG ${pin}_VERSION=//p" Dockerfile)"
+    [ -n "$v" ] || { echo "${pin}_VERSION missing in the Dockerfile" >&2; exit 2; }
+    printf -v "${pin}_VERSION" %s "$v"
+done
+[ -n "$PSP_VERSION" ] || { echo "PSP_VERSION missing in the Dockerfile" >&2; exit 2; }
+LABEL="lwa-postgres-tests=$$"
+PW=s3cret-pw
+WAIT="${WAIT:-180}"
+pass=0
+fail=0
+
+ok() { pass=$((pass + 1)); echo "ok   - $1"; }
+not_ok() { fail=$((fail + 1)); echo "FAIL - $1" >&2; }
+check() {
+    local name="$1"; shift
+    if "$@" >/dev/null 2>&1; then ok "$name"; else not_ok "$name"; fi
+}
+# expect <name> <want> <command...>: the command's stdout must equal <want>.
+expect() {
+    local name="$1" want="$2" got; shift 2
+    got="$("$@" 2>/dev/null)" || true
+    if [ "$got" = "$want" ]; then ok "$name"; else not_ok "$name"; echo "  want: $want" >&2; echo "  got:  ${got:0:300}" >&2; fi
+}
+finish() {
+    echo "$pass passed, $fail failed"
+    [ "$fail" -eq 0 ]
+}
+cleanup() {
+    local ids
+    ids="$(docker ps -aq --filter "label=$LABEL")"
+    # shellcheck disable=SC2086
+    [ -z "$ids" ] || docker rm -f -v $ids >/dev/null 2>&1 || true
+    ids="$(docker volume ls -q --filter "label=$LABEL")"
+    # shellcheck disable=SC2086
+    [ -z "$ids" ] || docker volume rm $ids >/dev/null 2>&1 || true
+    [ -z "${fixture:-}" ] || rm -rf "$fixture"
+}
+trap cleanup EXIT
+
+# Unique names; $$ separates parallel runs. The name is generated in a subshell, so no counter.
+cname() { echo "lwa-pg-$$-$(cut -c1-8 /proc/sys/kernel/random/uuid)"; }
+volume() {
+    local v; v="$(cname)"
+    docker volume create --label "$LABEL" "$v" >/dev/null
+    echo "$v"
+}
+# start <name> [docker run args...] -- [postgres args...]: runs the image detached, on no network
+# unless NET says otherwise.
+start() {
+    local name="$1"; shift
+    local -a dargs=()
+    while [ "$#" -gt 0 ] && [ "$1" != -- ]; do dargs+=("$1"); shift; done
+    [ "$#" -eq 0 ] || shift
+    docker run -d --name "$name" --label "$LABEL" --label claude.adhoc=1 --network "${NET:-none}" "${dargs[@]}" "$IMAGE" "$@" >/dev/null
+}
+ready() { docker exec "$1" pg_isready -h 127.0.0.1 -q; }
+wait_ready() {
+    local name="$1"
+    for _ in $(seq 1 "$WAIT"); do
+        ready "$name" 2>/dev/null && return 0
+        [ "$(docker inspect -f '{{.State.Running}}' "$name")" = true ] || break
+        sleep 1
+    done
+    echo "  $name did not become ready; last log lines:" >&2
+    docker logs "$name" 2>&1 | tail -n 15 >&2 || true
+    return 1
+}
+# sql <container> <query> [psql args]: tuples only, over the unix socket (local trust).
+sql() {
+    local c="$1" q="$2"; shift 2
+    docker exec "$c" psql -XtAq -v ON_ERROR_STOP=1 -U postgres "$@" -c "$q"
+}
+# addr <container>: the container's own address on its bridge network, where pg_hba.conf asks for
+# the password (the loopback is trust).
+addr() { docker exec "$1" hostname -i | awk '{print $1}'; }
+# pw_check <container> <user> <db> <password> <label>: the password works from the container's
+# own address, and a wrong one is refused (so the check cannot pass on trust).
+pw_check() {
+    local c="$1" u="$2" d="$3" p="$4" what="$5" a
+    a="$(addr "$c")"
+    expect "$what: the password works from the container's own address" "1" \
+        docker exec -e PGPASSWORD="$p" "$c" psql -XtAq -h "$a" -U "$u" -d "$d" -c 'select 1'
+    check "$what: a wrong password from that address is refused" bash -c \
+        "! docker exec -e PGPASSWORD='${p}-wrong' '$c' psql -XtAq -h '$a' -U '$u' -d '$d' -c 'select 1'"
+}
+# restart <container>: docker restart, then wait until the server answers on TCP again.
+restart() {
+    docker restart -t 30 "$1" >/dev/null && wait_ready "$1"
+}
+
+# gate_check: on amd64, a v3 image links the ISA gate into its executables (never into shared
+# objects) and a baseline one does not. A v3 image that runs here passed its own gate; the refusal
+# on an older CPU is kit/uarch.sh's job (CI runs it).
+gate_check() {
+    local arch gate='requires an x86-64-v3 CPU' bad what="do not carry"
+    arch="$(docker image inspect "$IMAGE" -f '{{.Architecture}}')"
+    if [ "$arch" != amd64 ]; then ok "gate: not applicable on $arch"; return; fi
+    [ "$UARCH" = v3 ] && what=carry
+    # Every ELF file in the PG bindir (scripts are skipped); lists those that break the rule.
+    bad="$(docker run --rm --network none --label "$LABEL" --entrypoint sh "$IMAGE" -c '
+        gate="$1"; uarch="$2"; n=0
+        for f in /usr/lib/postgresql/19/bin/*; do
+            [ -f "$f" ] || continue
+            [ "$(head -c 4 "$f" | od -An -c | tr -d " ")" = "177ELF" ] || continue
+            n=$((n + 1))
+            c="$(grep -c "$gate" "$f")" || c=0
+            if [ "$uarch" = v3 ]; then [ "$c" -ge 1 ] || echo "${f##*/}"; else [ "$c" -eq 0 ] || echo "${f##*/}"; fi
+        done
+        [ "$n" -ge 40 ] || echo "only $n ELF executables"' sh "$gate" "$UARCH" | paste -sd' ')"
+    expect "gate: every ELF executable in bin/ (${UARCH}) $what the v3 gate" "" echo "$bad"
+    expect "gate: no shared object carries the v3 gate" "0" \
+        docker run --rm --network none --label "$LABEL" --entrypoint sh "$IMAGE" -c "grep -l '$gate' /usr/lib/postgresql/19/lib/*.so* | wc -l"
+}
+
+# ---- image contract: metadata, files and users, no server ----
+contract() {
+    local sh=(docker run --rm --network none --label "$LABEL" --entrypoint sh "$IMAGE" -c)
+    expect "metadata: PGDATA is the official versioned directory" /var/lib/postgresql/19/docker "${sh[@]}" 'echo "$PGDATA"'
+    expect "metadata: VOLUME /var/lib/postgresql, SIGINT stop signal, port 5432, entrypoint and cmd" \
+        '{"/var/lib/postgresql":{}} SIGINT {"5432/tcp":{}} [docker-entrypoint.sh] [postgres]' \
+        docker image inspect "$IMAGE" -f '{{json .Config.Volumes}} {{.Config.StopSignal}} {{json .Config.ExposedPorts}} {{.Config.Entrypoint}} {{.Config.Cmd}}'
+    expect "user: the image starts as root, as the official one does (the entrypoint drops to postgres)" "0" \
+        docker run --rm --network none --label "$LABEL" --entrypoint id "$IMAGE" -u
+    expect "metadata: vendor label" "Lotus Web Agency" docker image inspect "$IMAGE" -f '{{index .Config.Labels "org.opencontainers.image.vendor"}}'
+    expect "metadata: kit-ref label equals kit/KIT_REF" "$(cat kit/KIT_REF)" docker image inspect "$IMAGE" -f '{{index .Config.Labels "com.lotuswebagency.kit-ref"}}'
+    # PGO=auto (the default): the server is profile-guided on amd64 and a plain build on arm64.
+    local want="$PGO"
+    if [ "$PGO" = auto ]; then
+        want=off
+        [ "$(docker image inspect "$IMAGE" -f '{{.Architecture}}')" = amd64 ] && want=on
+    fi
+    expect "metadata: pgo label matches the build ($want)" "$want" docker image inspect "$IMAGE" -f '{{index .Config.Labels "com.lotuswebagency.pgo"}}'
+    expect "user: postgres is 999:999 with the official home and /bin/bash" "999:999:/var/lib/postgresql:/bin/bash" \
+        "${sh[@]}" 'echo "$(id -u postgres):$(id -g postgres):$(getent passwd postgres | cut -d: -f6):$(getent passwd postgres | cut -d: -f7)"'
+    expect "dirs: /var/lib/postgresql 1777 and /run/postgresql 3777 (postgres-owned), initdb.d present" \
+        "1777 postgres /var/lib/postgresql|3777 postgres /run/postgresql|755 root /docker-entrypoint-initdb.d" \
+        "${sh[@]}" 'for d in /var/lib/postgresql /run/postgresql /docker-entrypoint-initdb.d; do printf "%s %s %s|" "$(stat -c %a "$d")" "$(stat -c %U "$d")" "$d"; done | sed "s/|\$//"'
+    expect "files: upstream license texts and this repository's own ship in the image" "ok" \
+        "${sh[@]}" 'for d in postgresql pgvector pg_cron pg_tde pg_stat_monitor pgaudit pg_repack wal2json docker-postgres; do [ -n "$(ls /usr/share/licenses/$d)" ] || exit 1; done; grep -q "Vasilii Dementev" /usr/share/licenses/lotuswebagency-postgres/LICENSE && echo ok'
+    expect "files: no setuid or setgid file anywhere" "" "${sh[@]}" 'find / -xdev -type f -perm /6000'
+    expect "files: busybox network and login applets are gone" "" \
+        "${sh[@]}" 'for a in nc wget telnet login passwd mount; do command -v $a; done; true'
+    expect "files: the official paths exist (versioned bin dir, sample config, forked entrypoints)" "ok" \
+        "${sh[@]}" 'test -x /usr/lib/postgresql/19/bin/pg_upgrade && grep -qF "listen_addresses = '"'*'"'" /usr/share/postgresql/postgresql.conf.sample && test -x /usr/local/bin/docker-entrypoint.sh && test -x /usr/local/bin/docker-ensure-initdb.sh && test -L /usr/local/bin/docker-enforce-initdb.sh && echo ok'
+    expect "binaries: the server and the client tools resolve on PATH" "" \
+        "${sh[@]}" 'for b in postgres initdb pg_ctl psql pg_dump pg_dumpall pg_restore pg_basebackup pg_upgrade pg_isready pg_controldata createdb vacuumdb reindexdb pgbench gosu bash; do command -v $b >/dev/null || echo "missing $b"; done'
+    expect "binaries: postgres --version runs as root and reports major 19" "19" \
+        bash -c "docker run --rm --network none --label '$LABEL' --entrypoint postgres '$IMAGE' --version | awk '{print \$3}' | cut -d. -f1"
+    expect "binaries: postgres --version is Percona Server for PostgreSQL $PSP_VERSION" "postgres (PostgreSQL) ${PSP_VERSION%.*} - Percona Server for PostgreSQL $PSP_VERSION" \
+        docker run --rm --network none --label "$LABEL" --entrypoint postgres "$IMAGE" --version
+    local flag
+    for flag in --with-icu --with-ssl=openssl --with-lz4 --with-zstd --with-libxml --with-libxslt --with-uuid=e2fs --with-ldap --with-readline --with-gssapi --with-pam --with-liburing --with-libcurl --with-libnuma --with-system-tzdata=/usr/share/zoneinfo --disable-rpath; do
+        check "build: pg_config --configure has $flag" bash -c "docker run --rm --network none --label '$LABEL' --entrypoint pg_config '$IMAGE' --configure | grep -qE -e \"'?$flag'? \" -e \"'?$flag'?\$\""
+    done
+    expect "build: the install tree is the official layout (sharedir, bindir)" "/usr/share/postgresql/19 /usr/lib/postgresql/19/bin" \
+        bash -c "docker run --rm --network none --label '$LABEL' --entrypoint pg_config '$IMAGE' --sharedir --bindir | paste -sd' '"
+    # No RPATH/RUNPATH check here: the runtime image has no readelf. kit/elf-audit.sh, a CI step on
+    # every build, fails on any RPATH or RUNPATH.
+    gate_check
+    expect "files: /usr/bin/psql is a working link to the PG bindir (client tools as in the Wolfi package)" \
+        "psql (PostgreSQL) ${PSP_VERSION%.*} - Percona Server for PostgreSQL $PSP_VERSION /usr/lib/postgresql/19/bin/psql" \
+        "${sh[@]}" 'echo "$(/usr/bin/psql --version) $(readlink /usr/bin/psql)"'
+    expect "env: LANG is en_US.utf8 and the locale exists" "en_US.utf8" \
+        "${sh[@]}" 'echo "$LANG"; locale -a | grep -qx en_US.utf8'
+    expect "env: PGHOST is not set (the compiled-in socket directory is the official one)" "" "${sh[@]}" 'echo "$PGHOST"'
+    expect "build: no time zone data in the install tree (system tzdata)" "absent" \
+        "${sh[@]}" 'test -e /usr/share/postgresql/19/timezone && echo present || echo absent'
+}
+
+# ---- initialization: password, TCP auth, custom user/db, initdb args, locale, persistence ----
+t_init() {
+    local c v; c="$(cname)"; v="$(volume)"
+    # The default bridge, not --network none: the loopback is trust in pg_hba.conf (as in the
+    # official image), so password checks need a connection from the container's own address.
+    NET=bridge start "$c" -e POSTGRES_PASSWORD="$PW" -e POSTGRES_USER=app -e POSTGRES_DB=appdb \
+        -e POSTGRES_INITDB_ARGS=--no-data-checksums -v "$v":/var/lib/postgresql --
+    if ! wait_ready "$c"; then not_ok "init: server starts on an empty volume"; return; fi
+    ok "init: server starts on an empty volume"
+    expect "init: POSTGRES_USER and POSTGRES_DB create the role and database" "app|appdb" \
+        sql "$c" "select current_user || '|' || current_database()" -U app -d appdb
+    pw_check "$c" app appdb "$PW" init
+    expect "init: the password is stored as SCRAM-SHA-256" "t" sql "$c" "select rolpassword like 'SCRAM-SHA-256\$%' from pg_authid where rolname = 'app'" -U app -d appdb
+    expect "init: listen_addresses is * (from the sample config)" "*" sql "$c" 'show listen_addresses' -U app -d appdb
+    expect "init: the socket directory is /var/run/postgresql" "/var/run/postgresql" sql "$c" 'show unix_socket_directories' -U app -d appdb
+    expect "init: POSTGRES_INITDB_ARGS reach initdb (checksums off)" "off" sql "$c" 'show data_checksums' -U app -d appdb
+    expect "init: the server identifies as Percona Server for PostgreSQL $PSP_VERSION" "PostgreSQL ${PSP_VERSION%.*} - Percona Server for PostgreSQL $PSP_VERSION" \
+        sql "$c" "select substring(version() from '^(.*) on ')" -U app -d appdb
+    expect "init: server major version 19, UTF8 encoding" "19|UTF8" \
+        sql "$c" "select current_setting('server_version_num')::int / 10000 || '|' || current_setting('server_encoding')" -U app -d appdb
+    expect "locale: the database uses en_US.utf8" "en_US.utf8" sql "$c" "select datcollate from pg_database where datname = 'appdb'" -U app -d appdb
+    expect "locale: the libc collations were imported into pg_collation" "t" sql "$c" "select count(*) > 0 from pg_collation where collname = 'en_US.utf8'" -U app -d appdb
+    expect "locale: COLLATE \"en_US.utf8\" sorts" "a,B,c" \
+        sql "$c" "select string_agg(x, ',' order by x collate \"en_US.utf8\") from (values ('B'),('a'),('c')) v(x)" -U app -d appdb
+    expect "tz: a named zone resolves from the system tzdata (Bangkok is UTC+7)" "07:00:00" \
+        sql "$c" "select (now() at time zone 'Asia/Bangkok') - (now() at time zone 'UTC')" -U app -d appdb
+    expect "tz: pg_timezone_names lists the zone database and timezone_abbreviations is Default" "true|Default" \
+        sql "$c" "select (select count(*) > 400 from pg_timezone_names) || '|' || current_setting('timezone_abbreviations')" -U app -d appdb
+    expect "ownership: PGDATA belongs to UID 999, mode 700" "999 700" docker exec "$c" stat -c '%u %a' /var/lib/postgresql/19/docker
+    expect "ownership: every file in PGDATA belongs to UID 999" "" docker exec "$c" find /var/lib/postgresql/19/docker '!' -user 999
+    expect "ownership: the server runs as UID 999 (PID 1)" "999" docker exec "$c" stat -c %u /proc/1
+    check "init: the init server finished before the real one started" bash -c "docker logs '$c' 2>&1 | grep -q 'PostgreSQL init process complete; ready for start up.'"
+    sql "$c" 'create table keep (v int); insert into keep values (42)' -U app -d appdb >/dev/null
+    check "stop: docker stop (SIGINT) shuts the server down and exits 0" bash -c "docker stop -t 30 '$c' >/dev/null && [ \"\$(docker inspect -f '{{.State.ExitCode}}' '$c')\" = 0 ]"
+    check "stop: the log shows a clean shutdown" bash -c "docker logs '$c' 2>&1 | grep -q 'database system is shut down'"
+    if [ "$TESTS" = smoke ]; then return; fi
+    docker start "$c" >/dev/null
+    wait_ready "$c" || true
+    expect "restart: data survives a container restart" "42" sql "$c" 'select v from keep' -U app -d appdb
+    check "restart: the second start skips initialization" bash -c "docker logs '$c' 2>&1 | grep -q 'Skipping initialization'"
+    docker rm -f "$c" >/dev/null
+    local c2; c2="$(cname)"
+    NET=bridge start "$c2" -v "$v":/var/lib/postgresql --
+    wait_ready "$c2" || true
+    pw_check "$c2" app appdb "$PW" "restart (recreated container)"
+    expect "restart: data survives a recreated container on the same volume" "42" \
+        docker exec -e PGPASSWORD="$PW" "$c2" psql -XtAq -h "$(addr "$c2")" -U app -d appdb -c 'select v from keep'
+}
+
+t_secrets() {
+    fixture="${fixture:-$(mktemp -d)}"
+    mkdir -p "$fixture/secrets"
+    chmod 755 "$fixture" "$fixture/secrets"
+    printf '%s' "$PW-from-file" > "$fixture/secrets/pw"
+    printf 'fileuser' > "$fixture/secrets/user"
+    printf 'filedb' > "$fixture/secrets/db"
+    chmod 644 "$fixture"/secrets/*
+    local c; c="$(cname)"
+    NET=bridge start "$c" -e POSTGRES_PASSWORD_FILE=/s/pw -e POSTGRES_USER_FILE=/s/user -e POSTGRES_DB_FILE=/s/db \
+        -v "$fixture/secrets":/s:ro --
+    if ! wait_ready "$c"; then not_ok "secrets: server starts with *_FILE variables"; return; fi
+    ok "secrets: server starts with *_FILE variables"
+    expect "secrets: user, database and password come from the files" "fileuser|filedb" \
+        docker exec -e PGPASSWORD="$PW-from-file" "$c" psql -XtAq -h "$(addr "$c")" -U fileuser -d filedb -c "select current_user || '|' || current_database()"
+    pw_check "$c" fileuser filedb "$PW-from-file" secrets
+    check "secrets: VAR and VAR_FILE together are refused" bash -c \
+        "docker run --rm --network none --label '$LABEL' -e POSTGRES_PASSWORD=a -e POSTGRES_PASSWORD_FILE=/s/pw -v '$fixture/secrets':/s:ro '$IMAGE' 2>&1 | grep -q 'are exclusive'"
+    expect "env: no password and no POSTGRES_HOST_AUTH_METHOD=trust is an error (exit 1)" "1" \
+        bash -c "docker run --rm --network none --label '$LABEL' '$IMAGE' >/dev/null 2>&1; echo \$?"
+}
+
+t_initdb_d() {
+    fixture="${fixture:-$(mktemp -d)}"
+    local d="$fixture/initdb.d"
+    mkdir -p "$d"
+    chmod 755 "$fixture"
+    echo "create table seen (step text); insert into seen values ('sql');" > "$d/10-plain.sql"
+    cat > "$d/20-exec.sh" <<'EOS'
+#!/bin/sh
+psql -v ON_ERROR_STOP=1 -U postgres -c "insert into seen values ('exec')"
+EOS
+    cat > "$d/30-sourced.sh" <<'EOS'
+psql -v ON_ERROR_STOP=1 -U postgres -c "insert into seen values ('sourced')"
+EOS
+    echo "insert into seen values ('ignored');" > "$d/90-ignored.txt"
+    # The compressed scripts are made inside the image, which carries gzip, xz and zstd.
+    docker run --rm -i --network none --label "$LABEL" --user "$(id -u):$(id -g)" -v "$d":/w -w /w --entrypoint sh "$IMAGE" -s <<'EOS'
+echo "insert into seen values ('gz');" | gzip -c > 40-gz.sql.gz
+echo "insert into seen values ('xz');" | xz -c > 50-xz.sql.xz
+echo "insert into seen values ('zst');" | zstd -q -c > 60-zst.sql.zst
+EOS
+    chmod 755 "$d/20-exec.sh"
+    chmod 644 "$d/10-plain.sql" "$d/30-sourced.sh" "$d/90-ignored.txt" "$d"/*.gz "$d"/*.xz "$d"/*.zst
+    local c; c="$(cname)"
+    start "$c" -e POSTGRES_PASSWORD="$PW" -v "$d":/docker-entrypoint-initdb.d:ro --
+    if ! wait_ready "$c"; then not_ok "initdb.d: server starts after the scripts ran"; return; fi
+    ok "initdb.d: server starts after the scripts ran"
+    expect "initdb.d: .sql, executable .sh, sourced .sh, .sql.gz, .sql.xz and .sql.zst run in name order" "sql exec sourced gz xz zst" \
+        sql "$c" "select string_agg(step, ' ' order by ctid) from seen"
+    check "initdb.d: an unknown extension is ignored" bash -c "docker logs '$c' 2>&1 | grep -q 'ignoring /docker-entrypoint-initdb.d/90-ignored.txt'"
+    echo "select this is not sql;" > "$d/05-bad.sql"
+    chmod 644 "$d/05-bad.sql"
+    check "initdb.d: a failing script stops initialization (non-zero exit)" bash -c \
+        "! docker run --rm --network none --label '$LABEL' -e POSTGRES_PASSWORD=x -v '$d':/docker-entrypoint-initdb.d:ro '$IMAGE' >/dev/null 2>&1"
+}
+
+t_ensure_initdb() {
+    local v; v="$(volume)"
+    check "ensure-initdb: initializes an empty data directory and exits 0" \
+        docker run --rm --network none --label "$LABEL" -e POSTGRES_PASSWORD="$PW" -v "$v":/var/lib/postgresql --entrypoint docker-ensure-initdb.sh "$IMAGE"
+    check "ensure-initdb: is a no-op on an initialized data directory" \
+        docker run --rm --network none --label "$LABEL" -e POSTGRES_PASSWORD="$PW" -v "$v":/var/lib/postgresql --entrypoint docker-ensure-initdb.sh "$IMAGE"
+    check "enforce-initdb: fails on an initialized data directory" \
+        bash -c "! docker run --rm --network none --label '$LABEL' -e POSTGRES_PASSWORD='$PW' -v '$v':/var/lib/postgresql --entrypoint docker-enforce-initdb.sh '$IMAGE'"
+}
+
+# ---- initialization options: custom socket directory, trust, WAL directory, C.UTF-8 ----
+t_options() {
+    local c v addr
+    # A PGHOST from a shared env_file (the database host of the application) must not reach the
+    # init-time psql: the entrypoint clears it, as upstream does, and uses the socket.
+    c="$(cname)"
+    start "$c" -e POSTGRES_PASSWORD="$PW" -e PGHOST=db -e POSTGRES_DB=appdb --
+    if wait_ready "$c"; then
+        ok "PGHOST: a fresh volume initializes with PGHOST=db in the environment"
+        expect "PGHOST: POSTGRES_DB was created" "appdb" sql "$c" 'select datname from pg_database where datname = '"'appdb'" -h /var/run/postgresql
+        expect "PGHOST: the compiled-in socket directory is /var/run/postgresql" "/var/run/postgresql" sql "$c" 'show unix_socket_directories' -h /var/run/postgresql
+        check "PGHOST: the socket file is in /var/run/postgresql" docker exec "$c" test -S /var/run/postgresql/.s.PGSQL.5432
+    else
+        not_ok "PGHOST: a fresh volume initializes with PGHOST=db in the environment"
+    fi
+
+    c="$(cname)"
+    NET=bridge start "$c" -e POSTGRES_HOST_AUTH_METHOD=trust --
+    if wait_ready "$c"; then
+        ok "trust: POSTGRES_HOST_AUTH_METHOD=trust starts without a password"
+        addr="$(docker exec "$c" hostname -i | awk '{print $1}')"
+        expect "trust: a connection from the container's own address needs no password" "1" \
+            docker exec "$c" psql -XtAq -h "$addr" -U postgres -c 'select 1'
+    else
+        not_ok "trust: POSTGRES_HOST_AUTH_METHOD=trust starts without a password"
+    fi
+
+    c="$(cname)"; v="$(volume)"
+    start "$c" -e POSTGRES_PASSWORD="$PW" -e POSTGRES_INITDB_WALDIR=/var/lib/postgresql/wal -v "$v":/var/lib/postgresql --
+    if wait_ready "$c"; then
+        ok "waldir: POSTGRES_INITDB_WALDIR starts"
+        expect "waldir: pg_wal is a symlink to the directory, owned by UID 999" "/var/lib/postgresql/wal 999" \
+            docker exec "$c" sh -c 'echo "$(readlink "$PGDATA/pg_wal") $(stat -c %u /var/lib/postgresql/wal)"'
+    else
+        not_ok "waldir: POSTGRES_INITDB_WALDIR starts"
+    fi
+
+    c="$(cname)"
+    start "$c" -e POSTGRES_PASSWORD="$PW" -e POSTGRES_INITDB_ARGS=--locale=C.UTF-8 --
+    if wait_ready "$c"; then
+        ok "locale: initdb --locale=C.UTF-8 starts"
+        expect "locale: the database uses C.UTF-8" "C.UTF-8" sql "$c" "select datcollate from pg_database where datname = 'postgres'"
+    else
+        not_ok "locale: initdb --locale=C.UTF-8 starts"
+    fi
+}
+
+# ---- build options the official image also has: GSSAPI and PAM in pg_hba.conf, io_uring ----
+t_features() {
+    local c; c="$(cname)"
+    start "$c" -e POSTGRES_PASSWORD="$PW" --
+    if wait_ready "$c"; then
+        ok "features: server starts"
+        # The view parses the file as it is now; a method the build lacks is an error row
+        # ("... is not supported on this platform"), and the server would refuse to load the file.
+        docker exec "$c" sh -c 'printf "%s\n" "host all all 192.0.2.0/24 gss include_realm=0 krb_realm=EXAMPLE.COM" "hostgssenc all all 198.51.100.0/24 gss" "host all all 203.0.113.0/24 pam pamservice=postgresql" >> "$PGDATA/pg_hba.conf"'
+        expect "features: pg_hba.conf lines with the gss and pam methods parse without error" "gss gss pam|0" \
+            sql "$c" "select (select string_agg(auth_method, ' ' order by line_number) from pg_hba_file_rules where auth_method in ('gss', 'pam')) || '|' || (select count(*) from pg_hba_file_rules where error is not null)"
+        check "features: pg_reload_conf() accepts the reload" sql "$c" 'select pg_reload_conf()'
+    else
+        not_ok "features: server starts"
+    fi
+
+    # io_uring needs the host kernel and a seccomp profile that allows it (Docker's default blocks
+    # it), and QEMU has no io_uring syscalls: only a native image on a host that allows it.
+    local arch host sysctl
+    arch="$(docker image inspect "$IMAGE" -f '{{.Architecture}}')"
+    host="$(docker version -f '{{.Server.Arch}}')"
+    sysctl="$(docker run --rm --network none --label "$LABEL" --entrypoint cat "$IMAGE" /proc/sys/kernel/io_uring_disabled 2>/dev/null || echo missing)"
+    # Kernels before 6.6 have no io_uring_disabled sysctl and allow io_uring.
+    if [ "$arch" != "$host" ] || { [ "$sysctl" != 0 ] && [ "$sysctl" != missing ]; }; then
+        echo "skip - io_uring: image $arch on a $host host, kernel.io_uring_disabled=$sysctl"
+        return
+    fi
+    c="$(cname)"
+    start "$c" --security-opt seccomp=unconfined -e POSTGRES_PASSWORD="$PW" -- postgres -c io_method=io_uring
+    if wait_ready "$c"; then
+        ok "io_uring: the server starts with -c io_method=io_uring"
+        expect "io_uring: io_method is io_uring and queries run" "io_uring|3" \
+            sql "$c" "create table uring (v int); insert into uring select generate_series(1, 3); checkpoint; select current_setting('io_method') || '|' || count(*) from uring"
+    else
+        not_ok "io_uring: the server starts with -c io_method=io_uring"
+    fi
+}
+
+# ---- extensions: pgvector, pg_trgm, the rest of contrib ----
+t_extensions() {
+    local c; c="$(cname)"
+    start "$c" -e POSTGRES_PASSWORD="$PW" --
+    if ! wait_ready "$c"; then not_ok "extensions: server starts"; return; fi
+    ok "extensions: server starts"
+    expect "extensions: vector and pg_trgm are available" "pg_trgm vector" \
+        sql "$c" "select string_agg(name, ' ' order by name) from pg_available_extensions where name in ('vector','pg_trgm')"
+    expect "extensions: pgvector is the pinned $PGVECTOR_VERSION" "$PGVECTOR_VERSION" sql "$c" "select default_version from pg_available_extensions where name = 'vector'"
+    check "extensions: CREATE EXTENSION vector and pg_trgm" sql "$c" 'create extension vector; create extension pg_trgm'
+    expect "pgvector: the installed extension version is the pinned $PGVECTOR_VERSION" "$PGVECTOR_VERSION" sql "$c" "select extversion from pg_extension where extname = 'vector'"
+    expect "pgvector: distance operator" "1" sql "$c" "select '[1,2,3]'::vector <-> '[1,2,4]'::vector"
+    check "pgvector: an HNSW index builds" sql "$c" "create table items (id int, e vector(3)); insert into items values (1, '[9,9,9]'), (2, '[1,1,1]'); create index on items using hnsw (e vector_l2_ops)"
+    expect "pgvector: the HNSW index answers a nearest-neighbor query" "2" \
+        sql "$c" "begin; set local enable_seqscan = off; select id from items order by e <-> '[1,1,2]' limit 1; commit"
+    expect "pg_trgm: the similarity operator" "t" sql "$c" "select 'postgres' % 'postgras'"
+    if [ "$TESTS" = smoke ]; then return; fi
+    # Every other extension the image ships but the ones that need a preload (t_pg_cron, t_percona).
+    local ext failed=""
+    for ext in $(sql "$c" "select name from pg_available_extensions where name not in ('pg_cron','pg_stat_monitor','pgaudit','pg_tde','plpgsql','vector','pg_trgm') order by 1"); do
+        sql "$c" "create extension \"$ext\" cascade" >/dev/null 2>&1 || failed="$failed $ext"
+    done
+    expect "extensions: every other extension installs" "" echo "${failed# }"
+    expect "extensions: the image ships at least 40 extensions" "t" sql "$c" "select count(*) >= 40 from pg_available_extensions"
+    expect "pg_cron: CREATE EXTENSION without the preload fails (unknown cron.database_name)" "t" \
+        bash -c "docker exec '$c' psql -XtAq -U postgres -c 'create extension pg_cron' 2>&1 | grep -q 'unrecognized configuration parameter \"cron.database_name\"' && echo t"
+    expect "pg_cron: shared_preload_libraries is empty by default, as upstream" "" sql "$c" 'show shared_preload_libraries'
+}
+
+t_pg_cron() {
+    local c; c="$(cname)"
+    start "$c" -e POSTGRES_PASSWORD="$PW" -- postgres -c shared_preload_libraries=pg_cron -c cron.database_name=postgres -c cron.use_background_workers=on
+    if ! wait_ready "$c"; then not_ok "pg_cron: server starts with the preload"; return; fi
+    ok "pg_cron: server starts with the preload"
+    expect "pg_cron: the preload is active" "pg_cron" sql "$c" 'show shared_preload_libraries'
+    check "pg_cron: CREATE EXTENSION pg_cron" sql "$c" 'create extension pg_cron'
+    sql "$c" 'create table ticks (at timestamptz default now())' >/dev/null
+    sql "$c" "select cron.schedule('tick', '1 seconds', 'insert into ticks default values')" >/dev/null
+    local rows=0
+    for _ in $(seq 1 30); do
+        rows="$(sql "$c" 'select count(*) from ticks')"
+        [ "$rows" -ge 2 ] && break
+        sleep 1
+    done
+    if [ "$rows" -ge 2 ]; then ok "pg_cron: a 1-second job ran at least twice"; else not_ok "pg_cron: a 1-second job ran at least twice (rows: $rows)"; fi
+    expect "pg_cron: the run log records successes" "t" sql "$c" "select count(*) > 0 from cron.job_run_details where status = 'succeeded'"
+}
+
+# ---- Percona and ops extensions: one container with every preload ----
+# pg_tde, pg_stat_monitor, pgaudit and pg_cron are preloaded together; pg_repack and wal2json need
+# no preload (wal2json needs wal_level=logical and, from PostgreSQL 19, output_plugin_libraries).
+t_percona() {
+    local c; c="$(cname)"
+    start "$c" -e POSTGRES_PASSWORD="$PW" -- postgres -c shared_preload_libraries=pg_cron,pg_stat_monitor,pgaudit,pg_tde \
+        -c cron.database_name=postgres -c pgaudit.log=read -c wal_level=logical -c output_plugin_libraries=wal2json
+    if ! wait_ready "$c"; then not_ok "percona: server starts with the four preloads"; return; fi
+    ok "percona: server starts with the four preloads"
+    expect "percona: the preloads are active" "pg_cron,pg_stat_monitor,pgaudit,pg_tde" sql "$c" 'show shared_preload_libraries'
+    check "percona: CREATE EXTENSION pg_cron, pg_stat_monitor, pgaudit, pg_tde and pg_repack" \
+        sql "$c" 'create extension pg_cron; create extension pg_stat_monitor; create extension pgaudit; create extension pg_tde; create extension pg_repack'
+    # pg_tde and pg_stat_monitor: extversion is the control file's default_version (the pin's
+    # major.minor is not derivable from the tag).
+    local ctl=/usr/share/postgresql/19/extension tde_v sm_v
+    tde_v="$(docker exec "$c" sed -n "s/^default_version *= *'\(.*\)'/\1/p" "$ctl/pg_tde.control")"
+    sm_v="$(docker exec "$c" sed -n "s/^default_version *= *'\(.*\)'/\1/p" "$ctl/pg_stat_monitor.control")"
+    expect "percona: extension versions are the pins (pg_tde, pg_stat_monitor, pgaudit, pg_repack)" \
+        "pg_tde $tde_v|pg_stat_monitor $sm_v|pgaudit $PGAUDIT_VERSION|pg_repack $PG_REPACK_VERSION" \
+        sql "$c" "select string_agg(extname || ' ' || extversion, '|' order by extname = 'pg_tde' desc, extname = 'pg_stat_monitor' desc, extname = 'pgaudit' desc) from pg_extension where extname in ('pg_tde','pg_stat_monitor','pgaudit','pg_repack')"
+
+    # pg_tde: a file key provider, an encrypted table, and the plaintext absent from its file.
+    # An ordinary table with the same marker proves the search can find plaintext.
+    check "pg_tde: a file key provider and a database key" sql "$c" "select pg_tde_add_database_key_provider_file('file-provider', '/var/lib/postgresql/tde-keyring.per'); select pg_tde_create_key_using_database_key_provider('db-key', 'file-provider'); select pg_tde_set_key_using_database_key_provider('db-key', 'file-provider')"
+    check "pg_tde: an encrypted table (tde_heap) takes inserts" sql "$c" "create table secret_tde (v text) using tde_heap; insert into secret_tde select 'PLAINTEXT-MARKER-0123456789' from generate_series(1, 200); create table secret_plain (v text); insert into secret_plain select 'PLAINTEXT-MARKER-0123456789' from generate_series(1, 200); checkpoint"
+    expect "pg_tde: the encrypted table reads back" "200" sql "$c" "select count(*) from secret_tde where v = 'PLAINTEXT-MARKER-0123456789'"
+    expect "pg_tde: pg_tde_is_encrypted is true for the encrypted table and false for the plain one" "true|false" \
+        sql "$c" "select pg_tde_is_encrypted('secret_tde') || '|' || pg_tde_is_encrypted('secret_plain')"
+    local tde plain
+    tde="$(sql "$c" "select pg_relation_filepath('secret_tde')")"
+    plain="$(sql "$c" "select pg_relation_filepath('secret_plain')")"
+    local marker=PLAINTEXT-MARKER-0123456789 dir=/var/lib/postgresql/19/docker
+    check "pg_tde: the marker is in the plain table's file" docker exec "$c" grep -aq "$marker" "$dir/$plain"
+    expect "pg_tde: the marker is not in the encrypted table's file" "0" bash -c "docker exec '$c' grep -ac '$marker' '$dir/$tde' || true"
+
+    # pg_stat_monitor: a distinctive query shows up.
+    sql "$c" "select 'psm-marker-' || 42" >/dev/null
+    expect "pg_stat_monitor: a query shows up in the pg_stat_monitor view" "t" \
+        sql "$c" "select count(*) > 0 from pg_stat_monitor where query like '%psm-marker-%' and query not like '%pg_stat_monitor%'"
+
+    # pgaudit: pgaudit.log = read writes an AUDIT line for a SELECT.
+    sql "$c" "create table audited (v int); insert into audited values (1)" >/dev/null
+    sql "$c" "select v from audited" >/dev/null
+    check "pgaudit: pgaudit.log=read emits an AUDIT line for a SELECT" bash -c "docker logs '$c' 2>&1 | grep -q 'AUDIT: SESSION,.*,READ,SELECT,.*select v from audited'"
+
+    # pg_repack: the client rewrites a table with a primary key.
+    sql "$c" "create table repacked (id int primary key, v text); insert into repacked select i, 'row' || i from generate_series(1, 1000) i; delete from repacked where id % 2 = 0" >/dev/null
+    check "pg_repack: pg_repack -t repacks a table" docker exec "$c" pg_repack -U postgres -d postgres -t repacked
+    expect "pg_repack: the table keeps its rows" "500" sql "$c" 'select count(*) from repacked'
+
+    # wal2json: a logical slot returns JSON for an insert.
+    sql "$c" "create table wj (id int primary key, v text)" >/dev/null
+    check "wal2json: a logical replication slot with the wal2json plugin" sql "$c" "select pg_create_logical_replication_slot('wj_slot', 'wal2json')"
+    sql "$c" "insert into wj values (1, 'one')" >/dev/null
+    expect "wal2json: a logical slot returns JSON for an insert" "insert|wj|one" \
+        sql "$c" "select c ->> 'kind' || '|' || (c ->> 'table') || '|' || (c -> 'columnvalues' ->> 1) from (select jsonb_array_elements(data::jsonb -> 'change') c from pg_logical_slot_get_changes('wj_slot', null, null) where data like '%\"insert\"%') x"
+}
+
+# ---- hardened runs ----
+# What the README documents: a tmpfs on /var/run/postgresql and the data directory on a volume.
+t_readonly() {
+    local v c; v="$(volume)"; c="$(cname)"
+    start "$c" --user 999:999 --read-only --cap-drop ALL --security-opt no-new-privileges --pids-limit 200 \
+        --tmpfs /var/run/postgresql:rw,nosuid,nodev,noexec,uid=999,gid=999,mode=3777 \
+        -v "$v":/var/lib/postgresql -e POSTGRES_PASSWORD="$PW" --
+    if ! wait_ready "$c"; then not_ok "read-only: --user 999:999 --read-only --cap-drop ALL starts, no capability added"; return; fi
+    ok "read-only: --user 999:999 --read-only --cap-drop ALL starts, no capability added"
+    expect "read-only: the root filesystem is read-only" "1" bash -c "docker exec '$c' sh -c 'touch /etc/x' 2>/dev/null; echo \$?"
+    expect "read-only: queries and writes work" "7" sql "$c" 'create table ro (v int); insert into ro values (7); select v from ro'
+    check "read-only: a restart works" restart "$c"
+    expect "read-only: the data survives the restart" "7" sql "$c" 'select v from ro'
+    if [ "$TESTS" = smoke ]; then return; fi
+    # Started as root, as most compose files do: the entrypoint chowns the data directory and
+    # drops to postgres with gosu: CHOWN for the first start, DAC_READ_SEARCH to walk a data
+    # directory it does not own, SETUID and SETGID for gosu.
+    local v2 c2; v2="$(volume)"; c2="$(cname)"
+    start "$c2" --read-only --cap-drop ALL --cap-add CHOWN --cap-add DAC_READ_SEARCH --cap-add SETUID --cap-add SETGID \
+        --security-opt no-new-privileges --pids-limit 200 \
+        --tmpfs /var/run/postgresql:rw,nosuid,nodev,noexec,uid=999,gid=999,mode=3777 \
+        -v "$v2":/var/lib/postgresql -e POSTGRES_PASSWORD="$PW" --
+    if ! wait_ready "$c2"; then not_ok "read-only: a root start with the four documented capabilities"; return; fi
+    ok "read-only: a root start with the four documented capabilities"
+    expect "read-only: the server runs as UID 999 after gosu" "999" docker exec "$c2" stat -c %u /proc/1
+    check "read-only: a root restart with the four capabilities" restart "$c2"
+}
+
+# ---- a data directory created by the official image ----
+t_official() {
+    # The floating official tag comes from Docker Hub: retry with backoff before failing.
+    if ! docker image inspect "$OFFICIAL_IMAGE" >/dev/null 2>&1; then
+        local attempt pulled=""
+        for attempt in 1 2 3; do
+            if docker pull -q "$OFFICIAL_IMAGE" >/dev/null 2>&1; then pulled=1; break; fi
+            [ "$attempt" -eq 3 ] || sleep $((attempt * 10))
+        done
+        if [ -z "$pulled" ]; then
+            not_ok "official: Hub pull failed for $OFFICIAL_IMAGE after 3 attempts (rate limit or outage; not an image defect)"
+            return
+        fi
+    fi
+    local v c; v="$(volume)"; c="$(cname)"
+    docker run -d --name "$c" --label "$LABEL" --label claude.adhoc=1 --network none -v "$v":/var/lib/postgresql -e POSTGRES_PASSWORD="$PW" "$OFFICIAL_IMAGE" >/dev/null
+    if ! wait_ready "$c"; then not_ok "official: $OFFICIAL_IMAGE initializes the volume"; return; fi
+    ok "official: $OFFICIAL_IMAGE initializes the volume"
+    docker exec "$c" psql -XtAq -v ON_ERROR_STOP=1 -U postgres -c "create extension pg_trgm; create table words (w text); insert into words select chr(97 + i % 26) || (i % 97) from generate_series(1, 2000) i; create index on words (w); create index on words using gin (w gin_trgm_ops); create table official (v text); insert into official values ('from-official')" >/dev/null
+    docker stop -t 30 "$c" >/dev/null
+    echo "  official image: $OFFICIAL_IMAGE, $(docker run --rm --network none --label "$LABEL" --entrypoint postgres "$OFFICIAL_IMAGE" --version)"
+    local n; n="$(cname)"
+    NET=bridge start "$n" -v "$v":/var/lib/postgresql --
+    if ! wait_ready "$n"; then not_ok "official: the new image starts on the official data directory"; return; fi
+    ok "official: the new image starts on the official data directory"
+    check "official: the entrypoint recognized the existing database" bash -c "docker logs '$n' 2>&1 | grep -q 'Skipping initialization'"
+    expect "official: data written by the official image reads back" "from-official" sql "$n" 'select v from official'
+    pw_check "$n" postgres postgres "$PW" "official: the password set by the official image"
+    expect "official: the b-tree and pg_trgm GIN indexes answer queries" "t" \
+        sql "$n" "begin; set local enable_seqscan = off; select count(*) > 0 from words where w = 'b1' or w % 'b1'; commit"
+    # The official image is Debian (its glibc and ICU), this one Wolfi, and both float: the server
+    # warns only when the version recorded in the data directory differs from what this image
+    # provides, so assert the warning in that case and skip it when the two images agree.
+    local warn mism
+    mism="$(sql "$n" "select count(*) from pg_database where datname in ('postgres', 'template1') and datcollversion is distinct from pg_database_collation_actual_version(oid)")"
+    warn="$(docker exec "$n" psql -XtAq -U postgres -c 'select 1' 2>&1 >/dev/null || true)"
+    if [ "$mism" -gt 0 ]; then
+        check "official: connecting warns about the collation version mismatch" grep -q 'collation version mismatch' <<<"$warn"
+    else
+        echo "skip - official: this image and $OFFICIAL_IMAGE report the same collation version; no warning to assert"
+        check "official: no collation warning when the versions agree" test "${warn#*collation version mismatch}" = "$warn"
+    fi
+    check "official: REFRESH COLLATION VERSION leaves no warning" bash -c \
+        "docker exec '$n' psql -XtAq -U postgres -c 'alter database postgres refresh collation version' -c 'alter database template1 refresh collation version' >/dev/null 2>&1; [ -z \"\$(docker exec '$n' psql -XtAq -U postgres -c 'select 1' 2>&1 >/dev/null)\" ]"
+    check "official: REINDEX DATABASE works" sql "$n" 'reindex database postgres'
+    expect "official: the data is intact after the reindex" "2000" sql "$n" 'select count(*) from words'
+}
+
+contract
+t_init
+t_extensions
+t_readonly
+if [ "$TESTS" = all ]; then
+    t_options
+    t_features
+    t_secrets
+    t_initdb_d
+    t_ensure_initdb
+    t_pg_cron
+    t_percona
+    t_official
+fi
+finish

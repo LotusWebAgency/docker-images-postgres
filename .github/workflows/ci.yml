@@ -1,0 +1,128 @@
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+  schedule:
+    - cron: "20 5 * * 1" # weekly rebuild: fresh Wolfi base and runtime libraries
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  # The pinned Wolfi digest must carry Chainguard's keyless signature before anything builds on
+  # it. Identity and issuer are the ones Chainguard documents for its public images (the
+  # "Provenance" tab of https://images.chainguard.dev/directory/image/wolfi-base).
+  verify-base:
+    name: verify base image signature
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: v3.1.7
+
+      - name: Verify the pinned base digest
+        run: |
+          set -euo pipefail
+          refs="$(grep -ohE 'cgr\.dev/chainguard/wolfi-base:[^@" ]+@sha256:[a-f0-9]{64}' Dockerfile | sort -u)"
+          [ -n "$refs" ] || { echo "no pinned wolfi-base reference found in the Dockerfile" >&2; exit 1; }
+          while read -r ref; do
+            echo "verifying ${ref%%:*}@${ref##*@}"
+            for attempt in 1 2 3; do
+              cosign verify "${ref%%:*}@${ref##*@}" \
+                --certificate-identity-regexp '^https://github\.com/chainguard-images/images/\.github/workflows/release\.yaml@refs/heads/main$' \
+                --certificate-oidc-issuer https://token.actions.githubusercontent.com >/dev/null && break
+              [ "$attempt" -lt 3 ] || exit 1
+              sleep $((attempt * 10))
+            done
+          done <<<"$refs"
+
+  build:
+    name: build ${{ matrix.uarch }}
+    needs: verify-base
+    strategy:
+      fail-fast: false
+      matrix:
+        uarch: [baseline, v3]
+    uses: LotusWebAgency/docker-images-workflows/.github/workflows/build-image.yml@v1
+    permissions:
+      contents: read
+      id-token: write
+    with:
+      namespace: lotuswebagency
+      image: postgres
+      # Docker Hub credentials are secrets of the `release` environment, which
+      # only `main` may enter; the job enters it only when it publishes, so
+      # pull requests never see them.
+      environment: release
+      push: ${{ github.event_name != 'pull_request' }}
+      platforms: linux/amd64,linux/arm64
+      # The arm64 build compiles the server and seven extensions under QEMU: about 40 minutes cold on a
+      # 12-core host, so a 4-vCPU hosted runner can take two hours or more, then the smoke run and
+      # the scan. The amd64 build runs with PGO (the Dockerfile default `auto` is on for amd64, off for
+      # arm64): instrumented build, regression and pgbench training, then the profiled build, 7 to 9
+      # minutes cold on a 12-core host (longer on a hosted runner). The test, smoke and publish builds
+      # run one after another; only the final publish builds both platforms together. 300 leaves
+      # headroom under GitHub's 360-minute job limit (the shared workflow defaults to 60).
+      timeout-minutes: 300
+      uarch: ${{ matrix.uarch }}
+      # The server and extensions are pinned sources, but the runtime libraries (OpenSSL, ICU,
+      # glibc and so on) and the base's packages are Wolfi's: `apk upgrade` floats them within the
+      # pinned base digest. So also fail on anything in CISA's KEV catalog (fixable or not) and on
+      # AGPL licenses, beyond the shared fixable CRITICAL/HIGH gate.
+      kev-gate: true
+      license-gate: true
+      # `19.x` (version-command) and `19` come from version-tag-levels; `latest` is fixed.
+      version-tag-levels: major
+      tags: |
+        type=raw,value=latest
+      test-command: UARCH=${{ matrix.uarch }} ./tests.sh
+      # The v3 gate: a v3 server must refuse to start on a CPU without x86-64-v3 (qemu Nehalem).
+      uarch-command: kit/uarch.sh "$IMAGE" "$UARCH" /usr/lib/postgresql/19/bin/postgres --version
+      # The server and the extensions are compiled here; the audit fails on any of their findings
+      # and on setuid/setgid files, and reports the Wolfi libraries'.
+      elf-audit: true
+      # QEMU runs the init, extension and read-only checks; amd64 runs the full list.
+      arm64-smoke: TESTS=smoke ./tests.sh
+      # The server is compiled from a pinned source, so the version tags are read back out of the
+      # image that just passed the tests: 19.0.1 and 19 (`postgres --version` prints
+      # "postgres (PostgreSQL) 19.0 - Percona Server for PostgreSQL 19.0.1").
+      version-command: docker run --rm --network none --entrypoint postgres "$IMAGE" --version | sed -n 's/.*Percona Server for PostgreSQL \([0-9][0-9.]*\).*/\1/p'
+      labels: |
+        org.opencontainers.image.title=postgres
+        org.opencontainers.image.description=PostgreSQL 19 built from Percona Server for PostgreSQL source on Wolfi, with pgvector, pg_cron, pg_tde, pg_stat_monitor, pgaudit, pg_repack, wal2json and contrib; a drop-in for the official postgres image.
+        org.opencontainers.image.url=https://hub.docker.com/r/lotuswebagency/postgres
+        org.opencontainers.image.documentation=${{ github.server_url }}/${{ github.repository }}#readme
+        org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+        org.opencontainers.image.revision=${{ github.sha }}
+        org.opencontainers.image.vendor=Lotus Web Agency
+        org.opencontainers.image.authors=Vasilii Dementev https://vasiliidementev.com
+        org.opencontainers.image.licenses=MIT AND PostgreSQL AND BSD-3-Clause AND Apache-2.0
+    # Environment secrets resolve in the called job only when the caller inherits secrets
+    # (actions/runner#4453). The repo holds no other secrets, and pull-request runs never
+    # enter `release`, so they still see none.
+    secrets: inherit
+
+  # The overview is documentation, so a failed build must not keep it stale on Docker Hub.
+  sync-description:
+    if: ${{ !cancelled() && github.event_name != 'pull_request' }}
+    needs: build
+    uses: LotusWebAgency/docker-images-workflows/.github/workflows/sync-description.yml@v1
+    with:
+      namespace: lotuswebagency
+      image: postgres
+      environment: release
+      short-description: "Percona-based PostgreSQL 19 on Wolfi: pgvector, pg_tde, pgaudit, pg_cron, wal2json. Drop-in."
+    secrets: inherit

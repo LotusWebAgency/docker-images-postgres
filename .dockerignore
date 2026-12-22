@@ -1,0 +1,13 @@
+.git
+.github
+.env
+.env.*
+**/.env*
+*.md
+CLAUDE.md
+AGENTS.md
+.claude/
+test-results/
+tests.sh
+renovate.json
+.trivyignore
