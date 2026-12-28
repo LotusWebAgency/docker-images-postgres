@@ -58,7 +58,7 @@ FROM lotuswebagency/postgres:19.0.1@sha256:...
 ## Forked entrypoint
 
 `docker-entrypoint.sh` and `docker-ensure-initdb.sh` are forks of the official image's scripts at the
-commit recorded in the README. Changes from upstream are marked `lwa:`. A new upstream commit is
+commit recorded in the README. They differ from upstream in their header only. A new upstream commit is
 merged by hand in a release pass; until then the image behaves as the fork does.
 
 ## Platforms
@@ -85,6 +85,7 @@ Not covered by automated tests, and so not claimed as verified:
 
 - `linux/arm64` on native hardware, and any arm64 scan in CI.
 - Starting on a data directory initialized by any image other than `postgres:19` (the Debian tag).
+- The [major upgrade](README.md#major-upgrades) steps from 17 and 18: run by hand, not on every build.
 - pg_cron with `cron.use_background_workers=off`.
 
 ## Breaking changes
