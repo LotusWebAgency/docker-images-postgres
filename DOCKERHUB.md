@@ -108,17 +108,16 @@ WAL in plaintext until `pg_tde.wal_encrypt` is on: see
 
 ## Coming from `postgres:19`
 
-- **Same UID 999** as the Debian tags. The `-alpine` tags use UID 70: started as root, the entrypoint
-  chowns an Alpine data directory for you; with `--user 999:999` or without the `CHOWN` capability,
-  `chown -R 999:999` it first. Alpine's musl sorts text differently from glibc, so `REINDEX` after
-  moving.
+- **Same UID 999** as the Debian tags.
+- **`-alpine` data directories: dump and restore, do not start this image on one.** Alpine's musl
+  sorts text differently from glibc and records no collation version, so indexes, range partitions and
+  constraints silently stop matching the data.
 - **Collation-version warning.** `postgres:19` is Debian 13 (glibc 2.41); this image currently has
   glibc 2.44, and ICU differs too. On a database moved from the official image you may see
   `database "..." has a collation version mismatch`, and `CREATE DATABASE` fails until `template1` is
-  refreshed. Rebuild the indexes first (`docker exec db reindexdb -U postgres --all`), then in every
-  database including `template1` run `ALTER COLLATION ... REFRESH VERSION` for each outdated libc or
-  ICU collation and `ALTER DATABASE ... REFRESH COLLATION VERSION`: the
-  [script is in the README](https://github.com/LotusWebAgency/docker-images-postgres#reusing-an-existing-data-directory).
+  refreshed. With the application stopped, rebuild the indexes, record the new versions only if that
+  succeeded, and check range partitions, `CHECK` constraints and materialized views, which a reindex
+  does not fix: [steps](https://github.com/LotusWebAgency/docker-images-postgres#after-a-collation-change).
   A later rebuild that moves glibc or ICU can bring the warning back.
 - **No LLVM JIT** (the server is built without it, `jit` is off), **no NLS** (messages are English
   only), no systemd, SELinux or DTrace support, **no `nss_wrapper`** (use `--user 999:999`, not an

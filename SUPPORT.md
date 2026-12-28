@@ -85,7 +85,9 @@ Not covered by automated tests, and so not claimed as verified:
 
 - `linux/arm64` on native hardware, and any arm64 scan in CI.
 - Starting on a data directory initialized by any image other than `postgres:19` (the Debian tag).
-- The [major upgrade](README.md#major-upgrades) steps from 17 and 18: run by hand, not on every build.
+- A complete [major upgrade](README.md#major-upgrades) from 17 or 18 and the dump-and-restore steps:
+  run by hand, not on every build (the refusals of the `pg_upgrade` block are tested).
+- Starting on an `-alpine` data directory: not supported, see the [README](README.md#reusing-an-existing-data-directory).
 - pg_cron with `cron.use_background_workers=off`.
 
 ## Breaking changes

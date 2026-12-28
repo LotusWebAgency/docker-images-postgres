@@ -168,7 +168,7 @@ collations after `SELECT pg_import_system_collations('pg_catalog');` in each dat
 A new cluster that does not need language-specific ordering can use PostgreSQL's builtin provider:
 `POSTGRES_INITDB_ARGS='--locale-provider=builtin --locale=C.UTF-8'`. It sorts by code point (`Z` before
 `a`), and its collation version does not move with glibc or ICU, so the
-[collation warning](#reusing-an-existing-data-directory) does not apply to the database default.
+[collation warning](#after-a-collation-change) does not apply to the database default.
 
 The server's socket directory is `/var/run/postgresql`, compiled in as in the Debian image, so `psql`
 and the other client tools reach it with no `PGHOST` set. The image's entrypoint is the official one,
@@ -249,6 +249,10 @@ ALTER SYSTEM SET pg_tde.wal_encrypt = on;
 ```
 
 Then `docker restart db`. WAL written before the restart stays as it was.
+
+From then on every start needs `pg_tde` in `shared_preload_libraries`. Without it the server stops with
+`could not locate a valid checkpoint record`. The data is intact and starts again once the preload is
+back: do not run `pg_resetwal`, which discards WAL the server still needs.
 
 With WAL encryption on, back up with `pg_tde_basebackup`, not `pg_basebackup`. Copy the server's
 `pg_tde` directory into the empty target first; `-E` encrypts the backup's WAL and works with the
@@ -338,17 +342,13 @@ A data directory made by the official Debian image, same major, starts as it is.
 exactly this: it initializes a volume with `postgres:19`, then starts this image on it, reads the data
 back and runs the collation steps below.
 
-- **`-alpine` volumes** belong to UID 70, not 999. Started as root (the default), the entrypoint
-  chowns the data directory to 999 and carries on; this needs the `CHOWN` capability (checked by hand,
-  not in `tests.sh`). Started with
-  `--user 999:999`, or with `--cap-drop ALL` and no `CHOWN`, chown it once yourself:
-  `docker run --rm -v pgdata:/var/lib/postgresql --entrypoint chown lotuswebagency/postgres:19 -R 999:999 /var/lib/postgresql`.
-  Alpine's musl libc has no real locale support, so text indexes made there sort differently from
-  glibc: run the `reindexdb` below after moving.
-- **The collation-version warning.** The official image is Debian 13 with glibc 2.41. This image has
-  currently glibc 2.44. glibc can change the sort order of the `en_US.utf8` locale between releases, and
-  ICU versions differ too. PostgreSQL records the version each database and collation was created with.
-  On the first connection to a moved database you may see:
+- **Do not start this image on an `-alpine` data directory: [dump and restore](#dump-and-restore)
+  into a new volume.** Alpine's musl libc sorts text by code point (`Z` before `a`), unlike glibc's
+  `en_US.utf8`, and records no collation version, so nothing warns you. Indexes, range partitions,
+  constraints and materialized views stop matching the data, and a unique key can be stored twice.
+- **The collation-version warning.** The official image is Debian 13 with glibc 2.41. This image
+  currently has glibc 2.44, and ICU versions differ too. PostgreSQL records the version each database and
+  collation was created with. On the first connection to a moved database you may see:
 
   ```text
   WARNING:  database "postgres" has a collation version mismatch
@@ -357,32 +357,77 @@ back and runs the collation steps below.
   ```
 
   Until `template1` is refreshed, `CREATE DATABASE` fails with
-  `template database "template1" has a collation version mismatch`.
-
-  Indexes on text may now be ordered differently: columns on the database's default collation and
-  columns with an explicit libc or ICU collation. Rebuild the indexes first, because recording the new
-  version only silences the warning. Then, in every database including `template1`, record it for the
-  collations and for the database:
-
-  ```sh
-  docker exec db reindexdb -U postgres --all
-  docker exec db psql -U postgres -XtAc 'SELECT datname FROM pg_database WHERE datallowconn' |
-  while IFS= read -r name; do
-    docker exec -i db psql -U postgres -X -q -v ON_ERROR_STOP=1 -d "$name" <<'SQL'
-  SET client_min_messages = warning;
-  SELECT format('ALTER COLLATION %s REFRESH VERSION', oid::regcollation)
-    FROM pg_collation WHERE collversion <> pg_collation_actual_version(oid) \gexec
-  SELECT format('ALTER DATABASE %I REFRESH COLLATION VERSION', current_database()) \gexec
-  SQL
-  done
-  ```
-
-  `reindexdb` locks tables while it works; `--concurrently` limits that. The same warning can come back
-  after a rebuild that moves glibc or ICU to a newer release, and the same steps apply. If the official
-  image and this one happen to carry the same versions, there is no warning.
+  `template database "template1" has a collation version mismatch`. Follow
+  [After a collation change](#after-a-collation-change).
 - **Other majors and old layouts.** With a data directory of another major version (17, 18), or a
   volume mounted at `/var/lib/postgresql/data`, the entrypoint refuses to start, as the official image
   does. See [Major upgrades](#major-upgrades).
+
+### After a collation change
+
+A newer glibc or ICU can sort text differently, in columns on the database's default collation and in
+columns with an explicit libc or ICU collation. This applies to a data directory moved from the official
+image, and again whenever a rebuild of this image moves glibc or ICU. Keep the application stopped until
+you are done.
+
+Rebuild the indexes, and record the new versions only if that succeeded, because recording them
+silences the warning:
+
+```sh
+docker exec db reindexdb -U postgres --all &&
+docker exec db psql -U postgres -XtAc 'SELECT datname FROM pg_database WHERE datallowconn' |
+while IFS= read -r name; do
+  docker exec -i db psql -U postgres -X -q -v ON_ERROR_STOP=1 -d "$name" <<'SQL' || break
+SET client_min_messages = warning;
+SELECT format('ALTER COLLATION %s REFRESH VERSION', oid::regcollation)
+  FROM pg_collation WHERE collversion <> pg_collation_actual_version(oid) \gexec
+SELECT format('ALTER DATABASE %I REFRESH COLLATION VERSION', current_database()) \gexec
+SQL
+done
+```
+
+If `reindexdb` stops with `could not create unique index`, the table holds duplicates that the outdated
+index let in, and no version was recorded. Find them with index scans off, delete or change the extra
+rows, and run the block again:
+
+```sql
+SET enable_indexscan = off; SET enable_indexonlyscan = off; SET enable_bitmapscan = off;
+SELECT k, count(*) FROM my_table GROUP BY k HAVING count(*) > 1;    -- k: the columns of the index
+```
+
+`reindexdb` locks tables while it works. With `--concurrently` it skips exclusion-constraint indexes:
+rebuild those with `REINDEX INDEX`, without `CONCURRENTLY`
+(`SELECT indexrelid::regclass FROM pg_index WHERE indisexclusion;` lists them).
+
+**Rebuilding indexes does not fix other things that depend on the sort order.** Check every database:
+
+```sql
+-- rows that are now in the wrong partition (range partitions on text)
+SELECT format('SELECT %L AS partition, count(*) FROM ONLY %s WHERE NOT (%s)',
+              oid::regclass, oid::regclass, pg_get_partition_constraintdef(oid))
+  FROM pg_class
+ WHERE relispartition AND relkind = 'r' AND pg_get_partition_constraintdef(oid) IS NOT NULL \gexec
+-- rows that no longer satisfy a CHECK constraint
+SELECT format('SELECT %L AS constraint, count(*) FROM %s WHERE NOT (%s)',
+              conname, conrelid::regclass, pg_get_expr(conbin, conrelid))
+  FROM pg_constraint WHERE contype = 'c' AND conrelid <> 0 \gexec
+```
+
+- A partitioned table with misplaced rows has to be reloaded, here for a table `my_table`. If a
+  statement fails (a foreign key that references the table, generated or identity columns, duplicate
+  keys), nothing changes; read the error.
+
+  ```sql
+  BEGIN;
+  CREATE TEMP TABLE reload ON COMMIT DROP AS SELECT * FROM my_table;
+  TRUNCATE my_table;
+  INSERT INTO my_table SELECT * FROM reload;
+  COMMIT;
+  ```
+
+- Rows that fail a `CHECK` have to be corrected.
+- In columns of your own range types over text, look for values with `lower(r) > upper(r)`.
+- `REFRESH MATERIALIZED VIEW` every materialized view that sorts or compares text.
 
 ### Differences
 
@@ -417,37 +462,62 @@ back and runs the collation steps below.
 ## Major upgrades
 
 This image carries PostgreSQL 19 only, and PostgreSQL does not read a data directory of an older
-major. Take a backup first.
+major. Take a backup first, and keep the application stopped until the move is finished.
 
 ### Dump and restore
 
-The simple path. Start `new-db` from this image on an empty volume, then:
+The simple path, and the only one for an `-alpine` data directory (of any major, 19 included). Leave
+`old-db` running and restore into a new, empty volume:
 
 ```sh
-docker exec old-db pg_dumpall -U postgres | docker exec -i new-db psql -X -U postgres
+docker run -d --name new-db -e POSTGRES_PASSWORD=change-me -v pg19_new:/var/lib/postgresql lotuswebagency/postgres:19 &&
+until docker exec new-db pg_isready -h 127.0.0.1 -q; do sleep 1; done &&
+docker exec old-db pg_dumpall -U postgres --load-via-partition-root > all.sql &&
+docker exec -i new-db psql -X -q -U postgres < all.sql > /dev/null 2> restore.log
+grep -A1 ERROR restore.log
 ```
 
-`role "postgres" already exists` is expected; read any other error. Role passwords travel in the dump.
-The extensions the old databases use have to exist in this image.
+- `role "postgres" already exists` is expected. Read every other error: the restore goes on after
+  one. A value that was valid under the old sort order (a text range, a `CHECK`) can be refused, and
+  then its table stays empty; correct it on the old server and start over with an empty volume.
+- `--load-via-partition-root` lets the new server pick the partition of each row. Without it, rows
+  that sort into another partition under the new collation are refused.
+- The extensions the old databases use have to exist in this image.
+- Role passwords travel in the dump. A password stored as MD5 does not work with the new cluster's
+  `scram-sha-256` rule in `pg_hba.conf`: set it again with `ALTER ROLE name PASSWORD '...'`.
+  `SELECT rolname FROM pg_authid WHERE rolpassword LIKE 'md5%';` lists these roles.
 
 ### pg_upgrade
 
-`pg_upgrade` needs the old and the new binaries side by side. This image has no apt and its binaries do
-not run on Debian, so upgrade with Debian's binaries in the official `postgres:19` image, then start
-this image on the result. The steps below copy the data: the old volume stays as it is, and the new one
-needs as much space again. Stop the old container cleanly, then, for a `postgres:18` volume named
-`pgdata`:
+For Debian data directories. `pg_upgrade` needs the old and the new binaries side by side. This image
+has no apt and its binaries do not run on Debian, so upgrade with Debian's binaries in the official
+`postgres:19` image, then start this image on the result. The data is copied: the old volume stays as
+it is, and the new one needs as much space again.
+
+Every extension installed in the old cluster has to exist in this image
+(`SELECT extname FROM pg_extension;` in each database): drop the others first. The upgrade would
+succeed with Debian's packages, and this image would then fail on them with `could not access file`.
+
+For a `postgres:18` volume named `pgdata`:
 
 ```sh
-docker stop old-db
-docker volume create pg19data
-docker run --rm -i -e OLD=18 -v pgdata:/old -v pg19data:/var/lib/postgresql postgres:19 bash -s <<'EOF'
+docker stop -t 120 old-db &&
+docker volume create pg19_new &&
+docker run --rm -i -e OLD=18 -v pgdata:/old -v pg19_new:/var/lib/postgresql postgres:19 bash -s <<'EOF' &&
+{
 set -euo pipefail
+old=/old/$OLD/docker
+[ ! -f /old/PG_VERSION ] || old=/old    # a postgres:17 volume has the data at its root
+[ "$(cat "$old/PG_VERSION" 2>/dev/null)" = "$OLD" ] ||
+  { echo "no PostgreSQL $OLD data in the old volume: check OLD and the volume name" >&2; exit 1; }
+[ ! -e "$old/postmaster.pid" ] ||
+  { echo "the old server is running or was not shut down cleanly: start it and stop it again" >&2; exit 1; }
+[ ! -e "$PGDATA/PG_VERSION" ] ||
+  { echo "the new volume is not empty: remove it and run again" >&2; exit 1; }
 apt-get update
 # For each non-contrib extension in use, add its package for both versions (postgresql-18-pgvector
 # postgresql-19-pgvector).
 apt-get install -y --no-install-recommends postgresql-$OLD
-old=/old/18/docker    # from postgres:17 (volume mounted at .../data): old=/old, and OLD=17 above
 opts=
 [ "$(/usr/lib/postgresql/$OLD/bin/pg_controldata "$old" | awk '/checksum version/ {print $NF}')" != 0 ] ||
   opts=--no-data-checksums
@@ -457,14 +527,21 @@ gosu postgres initdb -D "$PGDATA" -U postgres $opts
 gosu postgres pg_upgrade -b /usr/lib/postgresql/$OLD/bin -B /usr/lib/postgresql/19/bin \
   -d "$old" -D "$PGDATA" -U postgres
 cp "$old/pg_hba.conf" "$PGDATA/"
+} < /dev/null
 EOF
-docker run -d --name db -v pg19data:/var/lib/postgresql lotuswebagency/postgres:19
+docker run -d --name db -v pg19_new:/var/lib/postgresql lotuswebagency/postgres:19
 ```
 
-`-U postgres` is the old cluster's superuser: use your `POSTGRES_USER` if you set one. Settings in
-`postgresql.conf` and from `ALTER SYSTEM` are not carried over; apply them again. Then run the
-[collation steps](#reusing-an-existing-data-directory) (the data was last indexed with Debian's glibc)
-and rebuild the statistics:
+- For `postgres:17` (volume mounted at `/var/lib/postgresql/data`), set `OLD=17`.
+- `-U postgres` is the old cluster's superuser: use your `POSTGRES_USER` if you set one.
+- **If a step fails, nothing is started.** Before you run the block again, remove the new volume, and
+  only that one: `docker volume rm pg19_new`. `pgdata` is your data.
+- After a kill or a crash the old directory still has its `postmaster.pid` and is refused: start the
+  old server, then stop it with `docker stop -t 120`.
+- Settings in `postgresql.conf` and from `ALTER SYSTEM` are not carried over; apply them again.
+
+Before the application connects, follow [After a collation change](#after-a-collation-change) (the
+data was last indexed with Debian's glibc), then rebuild the statistics:
 
 ```sh
 docker exec db vacuumdb -U postgres --all --analyze-in-stages --missing-stats-only
