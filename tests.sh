@@ -11,7 +11,7 @@
 #   PGO=auto|on|off                       the build's PGO setting (default auto: the image must
 #                                         say on for amd64 and off for arm64)
 #
-# Containers run with --network none unless a test needs a non-loopback address (password checks:
+# Needs docker and jq on the host. Containers run with --network none unless a test needs a non-loopback address (password checks:
 # the loopback is trust in pg_hba.conf, as in the official image). Clients run inside the container.
 # Containers and volumes carry a label and are removed on exit.
 # SQL with $$ quoting and jq-style literals are single-quoted on purpose.
@@ -29,7 +29,7 @@ PGO="${PGO:-auto}"
 case "$PGO" in auto | on | off) ;; *) echo "PGO must be auto, on or off" >&2; exit 2 ;; esac
 # The versions the image must report are the Dockerfile's pins.
 PSP_VERSION="$(sed -n 's/^ARG PSP_VERSION=//p' Dockerfile)"
-for pin in PGVECTOR PG_TDE PG_STAT_MONITOR PGAUDIT PG_REPACK WAL2JSON; do
+for pin in PGVECTOR PG_CRON PG_TDE PG_STAT_MONITOR PGAUDIT PG_REPACK WAL2JSON; do
     v="$(sed -n "s/^ARG ${pin}_VERSION=//p" Dockerfile)"
     [ -n "$v" ] || { echo "${pin}_VERSION missing in the Dockerfile" >&2; exit 2; }
     printf -v "${pin}_VERSION" %s "$v"
@@ -144,6 +144,18 @@ gate_check() {
         docker run --rm --network none --label "$LABEL" --entrypoint sh "$IMAGE" -c "grep -l '$gate' /usr/lib/postgresql/19/lib/*.so* | wc -l"
 }
 
+# sbom_check: the CycloneDX file the SBOM attestation reads names every pin of the Dockerfile.
+sbom_check() {
+    local got want
+    got="$(docker run --rm --network none --label "$LABEL" --entrypoint cat "$IMAGE" /usr/share/sbom/postgres.cdx.json |
+        jq -r '.components[] | "\(.name) \(.version)"' | sort)"
+    want="$(printf '%s\n' "postgresql ${PSP_VERSION%.*}" "percona-server-postgresql $PSP_VERSION" "pgvector $PGVECTOR_VERSION" \
+        "pg_cron $PG_CRON_VERSION" "pg_tde $PG_TDE_VERSION" "libkmip $(sed -n 's/^ARG LIBKMIP_COMMIT=//p' Dockerfile)" \
+        "pg_stat_monitor $PG_STAT_MONITOR_VERSION" "pgaudit $PGAUDIT_VERSION" "pg_repack $PG_REPACK_VERSION" \
+        "wal2json $WAL2JSON_VERSION" | sort)"
+    [ "$got" = "$want" ]
+}
+
 # ---- image contract: metadata, files and users, no server ----
 contract() {
     local sh=(docker run --rm --network none --label "$LABEL" --entrypoint sh "$IMAGE" -c)
@@ -163,6 +175,18 @@ contract() {
         [ "$(docker image inspect "$IMAGE" -f '{{.Architecture}}')" = amd64 ] && want=on
     fi
     expect "metadata: pgo label matches the build ($want)" "$want" docker image inspect "$IMAGE" -f '{{index .Config.Labels "com.lotuswebagency.pgo"}}'
+    # The label only repeats the build argument. build/server.sh records how many backend objects gcc
+    # found a profile for, which is zero or no record at all when the profile was not used.
+    if [ "$want" = on ]; then
+        expect "pgo: more than 700 backend objects were compiled with the training profile" "ok" \
+            "${sh[@]}" 'read -r used total < /usr/share/postgresql/19/pgo-profile && [ "$used" -gt 700 ] && [ "$used" -le "$total" ] && echo ok'
+    else
+        expect "pgo: no profile record in a build without PGO" "absent" \
+            "${sh[@]}" 'test -e /usr/share/postgresql/19/pgo-profile && echo present || echo absent'
+    fi
+    expect "build: pg_config reports no profile flags (extensions must not inherit them)" "clean" \
+        "${sh[@]}" 'flags="$(pg_config --cflags --cppflags --ldflags --ldflags_ex --ldflags_sl --configure)" || exit 1; case "$flags" in *fprofile*) echo "$flags" ;; *) echo clean ;; esac'
+    check "sbom: every source-built component is listed with its pinned version" sbom_check
     expect "user: postgres is 999:999 with the official home and /bin/bash" "999:999:/var/lib/postgresql:/bin/bash" \
         "${sh[@]}" 'echo "$(id -u postgres):$(id -g postgres):$(getent passwd postgres | cut -d: -f6):$(getent passwd postgres | cut -d: -f7)"'
     expect "dirs: /var/lib/postgresql 1777 and /run/postgresql 3777 (postgres-owned), initdb.d present" \
@@ -194,7 +218,9 @@ contract() {
         "psql (PostgreSQL) ${PSP_VERSION%.*} - Percona Server for PostgreSQL $PSP_VERSION /usr/lib/postgresql/19/bin/psql" \
         "${sh[@]}" 'echo "$(/usr/bin/psql --version) $(readlink /usr/bin/psql)"'
     expect "env: LANG is en_US.utf8 and the locale exists" "en_US.utf8" \
-        "${sh[@]}" 'echo "$LANG"; locale -a | grep -qx en_US.utf8'
+        "${sh[@]}" 'locale -a | grep -qx en_US.utf8 && echo "$LANG"'
+    expect "env: PG_VERSION is the PostgreSQL release of the server, as in the official image" "${PSP_VERSION%.*}" \
+        "${sh[@]}" 'echo "$PG_VERSION"'
     expect "env: PGHOST is not set (the compiled-in socket directory is the official one)" "" "${sh[@]}" 'echo "$PGHOST"'
     expect "build: no time zone data in the install tree (system tzdata)" "absent" \
         "${sh[@]}" 'test -e /usr/share/postgresql/19/timezone && echo present || echo absent'
@@ -300,10 +326,60 @@ EOS
     expect "initdb.d: .sql, executable .sh, sourced .sh, .sql.gz, .sql.xz and .sql.zst run in name order" "sql exec sourced gz xz zst" \
         sql "$c" "select string_agg(step, ' ' order by ctid) from seen"
     check "initdb.d: an unknown extension is ignored" bash -c "docker logs '$c' 2>&1 | grep -q 'ignoring /docker-entrypoint-initdb.d/90-ignored.txt'"
-    echo "select this is not sql;" > "$d/05-bad.sql"
-    chmod 644 "$d/05-bad.sql"
+
+    # A script that fails leaves a half-initialized data directory, which the next start accepts
+    # (upstream behavior, see the README): what a restart policy would do, then the documented fix.
+    local f="$fixture/failing.d" v b
+    mkdir -p "$f"
+    echo "create table seen (step text); insert into seen values ('before');" > "$f/10-before.sql"
+    echo "select this is not sql;" > "$f/20-bad.sql"
+    echo "insert into seen values ('after');" > "$f/30-after.sql"
+    chmod 755 "$f"
+    chmod 644 "$f"/*
+    v="$(volume)"; b="$(cname)"
     check "initdb.d: a failing script stops initialization (non-zero exit)" bash -c \
-        "! docker run --rm --network none --label '$LABEL' -e POSTGRES_PASSWORD=x -v '$d':/docker-entrypoint-initdb.d:ro '$IMAGE' >/dev/null 2>&1"
+        "! docker run --name '$b' --label '$LABEL' --label claude.adhoc=1 --network none -e POSTGRES_PASSWORD=x -v '$v':/var/lib/postgresql -v '$f':/docker-entrypoint-initdb.d:ro '$IMAGE' >/dev/null 2>&1"
+    docker start "$b" >/dev/null
+    if ! wait_ready "$b"; then not_ok "initdb.d: the next start accepts the half-initialized data directory"; return; fi
+    ok "initdb.d: the next start accepts the half-initialized data directory"
+    check "initdb.d: that start skips initialization" bash -c "docker logs '$b' 2>&1 | grep -q 'Skipping initialization'"
+    expect "initdb.d: the scripts after the failing one never ran" "before" sql "$b" "select string_agg(step, ' ') from seen"
+    docker rm -f "$b" >/dev/null
+    docker volume rm "$v" >/dev/null
+    rm "$f/20-bad.sql"
+    v="$(volume)"; b="$(cname)"
+    start "$b" -e POSTGRES_PASSWORD=x -v "$v":/var/lib/postgresql -v "$f":/docker-entrypoint-initdb.d:ro --
+    if ! wait_ready "$b"; then not_ok "initdb.d: a wiped volume and fixed scripts initialize"; return; fi
+    expect "initdb.d: a wiped volume and fixed scripts run every step" "before after" sql "$b" "select string_agg(step, ' ' order by ctid) from seen"
+}
+
+# ---- data directories the image must not start on top of, or next to ----
+# refused <label> <volume> <mount point> <path named in the error>
+refused() {
+    local what="$1" v="$2" mnt="$3" path="$4" out rc=0
+    out="$(docker run --rm --network none --label "$LABEL" -e POSTGRES_PASSWORD="$PW" -v "$v":"$mnt" "$IMAGE" 2>&1)" || rc=$?
+    if [ "$rc" = 1 ] && grep -qF 'appears to be PostgreSQL data in' <<<"$out" && grep -qF "$path" <<<"$out"; then
+        ok "$what"
+    else
+        not_ok "$what"; echo "  exit $rc: ${out:0:300}" >&2
+    fi
+}
+# seed <volume> <directory below the volume> <major>: a PG_VERSION file, which is what the
+# entrypoint looks for.
+seed() {
+    docker run --rm --network none --label "$LABEL" -v "$1":/w --entrypoint sh "$IMAGE" -c "mkdir -p '/w/$2' && echo '$3' > '/w/$2/PG_VERSION'"
+}
+t_old_layouts() {
+    local v
+    v="$(volume)"; seed "$v" . 17
+    refused "old layout: a 17 volume mounted at /var/lib/postgresql/data is refused" "$v" /var/lib/postgresql/data /var/lib/postgresql/data
+    refused "old layout: a 17 volume mounted at /var/lib/postgresql is refused" "$v" /var/lib/postgresql /var/lib/postgresql
+    v="$(volume)"
+    refused "old layout: an empty volume at /var/lib/postgresql/data is refused" "$v" /var/lib/postgresql/data '/var/lib/postgresql/data (unused mount/volume)'
+    v="$(volume)"; seed "$v" 18/docker 18
+    refused "older major: a volume holding 18/docker is refused" "$v" /var/lib/postgresql /var/lib/postgresql/18/docker
+    expect "older major: no database was initialized next to it" "/w/18/docker/PG_VERSION" \
+        docker run --rm --network none --label "$LABEL" -v "$v":/w --entrypoint sh "$IMAGE" -c 'find /w -name PG_VERSION'
 }
 
 t_ensure_initdb() {
@@ -360,6 +436,16 @@ t_options() {
         expect "locale: the database uses C.UTF-8" "C.UTF-8" sql "$c" "select datcollate from pg_database where datname = 'postgres'"
     else
         not_ok "locale: initdb --locale=C.UTF-8 starts"
+    fi
+
+    c="$(cname)"
+    start "$c" -e POSTGRES_PASSWORD="$PW" -e 'POSTGRES_INITDB_ARGS=--locale-provider=builtin --locale=C.UTF-8' --
+    if wait_ready "$c"; then
+        ok "locale: the builtin C.UTF-8 provider starts"
+        expect "locale: every database uses the builtin provider, whose version does not follow glibc" "b C.UTF-8 1" \
+            sql "$c" "select distinct datlocprovider::text || ' ' || datlocale || ' ' || pg_database_collation_actual_version(oid) from pg_database"
+    else
+        not_ok "locale: the builtin C.UTF-8 provider starts"
     fi
 }
 
@@ -461,14 +547,13 @@ t_percona() {
     expect "percona: the preloads are active" "pg_cron,pg_stat_monitor,pgaudit,pg_tde" sql "$c" 'show shared_preload_libraries'
     check "percona: CREATE EXTENSION pg_cron, pg_stat_monitor, pgaudit, pg_tde and pg_repack" \
         sql "$c" 'create extension pg_cron; create extension pg_stat_monitor; create extension pgaudit; create extension pg_tde; create extension pg_repack'
-    # pg_tde and pg_stat_monitor: extversion is the control file's default_version (the pin's
-    # major.minor is not derivable from the tag).
-    local ctl=/usr/share/postgresql/19/extension tde_v sm_v
-    tde_v="$(docker exec "$c" sed -n "s/^default_version *= *'\(.*\)'/\1/p" "$ctl/pg_tde.control")"
-    sm_v="$(docker exec "$c" sed -n "s/^default_version *= *'\(.*\)'/\1/p" "$ctl/pg_stat_monitor.control")"
-    expect "percona: extension versions are the pins (pg_tde, pg_stat_monitor, pgaudit, pg_repack)" \
-        "pg_tde $tde_v|pg_stat_monitor $sm_v|pgaudit $PGAUDIT_VERSION|pg_repack $PG_REPACK_VERSION" \
-        sql "$c" "select string_agg(extname || ' ' || extversion, '|' order by extname = 'pg_tde' desc, extname = 'pg_stat_monitor' desc, extname = 'pgaudit' desc) from pg_extension where extname in ('pg_tde','pg_stat_monitor','pgaudit','pg_repack')"
+    # pg_cron, pg_tde and pg_stat_monitor version their SQL objects as major.minor; the last two
+    # also report the full release, which must be the pin.
+    expect "percona: pg_tde and pg_stat_monitor report the pinned releases" "pg_tde $PG_TDE_VERSION|$PG_STAT_MONITOR_VERSION" \
+        sql "$c" "select pg_tde_version() || '|' || pg_stat_monitor_version()"
+    expect "percona: extension versions are the pins" \
+        "pg_cron ${PG_CRON_VERSION%.*}|pg_repack $PG_REPACK_VERSION|pg_stat_monitor ${PG_STAT_MONITOR_VERSION%.*}|pg_tde ${PG_TDE_VERSION%.*}|pgaudit $PGAUDIT_VERSION" \
+        sql "$c" "select string_agg(extname || ' ' || extversion, '|' order by extname collate \"C\") from pg_extension where extname in ('pg_cron','pg_tde','pg_stat_monitor','pgaudit','pg_repack')"
 
     # pg_tde: a file key provider, an encrypted table, and the plaintext absent from its file.
     # An ordinary table with the same marker proves the search can find plaintext.
@@ -505,6 +590,43 @@ t_percona() {
     sql "$c" "insert into wj values (1, 'one')" >/dev/null
     expect "wal2json: a logical slot returns JSON for an insert" "insert|wj|one" \
         sql "$c" "select c ->> 'kind' || '|' || (c ->> 'table') || '|' || (c -> 'columnvalues' ->> 1) from (select jsonb_array_elements(data::jsonb -> 'change') c from pg_logical_slot_get_changes('wj_slot', null, null) where data like '%\"insert\"%') x"
+}
+
+# ---- pg_tde: WAL is plaintext until pg_tde.wal_encrypt is on ----
+# wal_has <container> <directory> <string>: the string is in some file of the directory.
+wal_has() { docker exec "$1" grep -aqr -- "$3" "$2"; }
+t_wal_encryption() {
+    local c v data=/var/lib/postgresql/19/docker copy=/var/lib/postgresql/backup
+    c="$(cname)"; v="$(volume)"
+    start "$c" -e POSTGRES_PASSWORD="$PW" -v "$v":/var/lib/postgresql -- postgres -c shared_preload_libraries=pg_tde
+    if ! wait_ready "$c"; then not_ok "wal: server starts with pg_tde"; return; fi
+    sql "$c" 'create extension pg_tde' >/dev/null
+    sql "$c" "select pg_tde_add_database_key_provider_file('file-provider', '/var/lib/postgresql/tde-keyring.per'); select pg_tde_create_key_using_database_key_provider('db-key', 'file-provider'); select pg_tde_set_key_using_database_key_provider('db-key', 'file-provider')" >/dev/null
+    expect "wal: pg_tde.wal_encrypt is off by default" "off" sql "$c" 'show pg_tde.wal_encrypt'
+    sql "$c" "create table hidden (v text) using tde_heap; insert into hidden values ('WAL-OFF-MARKER-0123456789'); checkpoint" >/dev/null
+    check "wal: with wal_encrypt off, a row of an encrypted table is readable in pg_wal" wal_has "$c" "$data/pg_wal" WAL-OFF-MARKER-0123456789
+
+    check "wal: a server key from a global provider, then wal_encrypt = on" sql "$c" "select pg_tde_add_global_key_provider_file('wal-provider', '/var/lib/postgresql/wal-keyring.per'); select pg_tde_create_key_using_global_key_provider('wal-key', 'wal-provider'); select pg_tde_set_server_key_using_global_key_provider('wal-key', 'wal-provider')"
+    sql "$c" 'alter system set pg_tde.wal_encrypt = on' >/dev/null
+    if ! restart "$c"; then not_ok "wal: server restarts with wal_encrypt = on"; return; fi
+    expect "wal: pg_tde.wal_encrypt is on after the restart" "on" sql "$c" 'show pg_tde.wal_encrypt'
+    sql "$c" "create table shown (v text); insert into hidden values ('WAL-ON-MARKER-0123456789'); insert into shown values ('WAL-ON-MARKER-0123456789'); checkpoint" >/dev/null
+    check "wal: the server wrote the rows (the plain table's file has the marker)" docker exec "$c" sh -c 'grep -aq WAL-ON-MARKER-0123456789 "$PGDATA/$(psql -XtAq -U postgres -c "select pg_relation_filepath('"'shown'"')")"'
+    check "wal: with wal_encrypt on, rows written since are not readable in pg_wal" bash -c \
+        "docker exec '$c' sh -c 'grep -aqr WAL-ON-MARKER-0123456789 $data/pg_wal; [ \$? = 1 ]'"
+
+    # The backup the README documents: the pg_tde directory goes into the target first, then
+    # pg_tde_basebackup -E writes encrypted WAL next to it.
+    check "wal: pg_tde_basebackup -E takes a backup" docker exec -u postgres "$c" sh -c \
+        "mkdir -m 700 $copy && cp -a $data/pg_tde $copy/ && pg_tde_basebackup -D $copy -E"
+    check "wal: the backup's WAL does not show the rows either" bash -c \
+        "docker exec '$c' sh -c 'grep -aqr WAL-ON-MARKER-0123456789 $copy/pg_wal; [ \$? = 1 ]'"
+    local r; r="$(cname)"
+    start "$r" -e PGDATA="$copy" -v "$v":/var/lib/postgresql -- postgres -c shared_preload_libraries=pg_tde
+    if ! wait_ready "$r"; then not_ok "wal: a server starts on the backup"; return; fi
+    ok "wal: a server starts on the backup"
+    expect "wal: the backup holds the encrypted table's rows" "2|on" \
+        sql "$r" "select count(*) || '|' || current_setting('pg_tde.wal_encrypt') from hidden"
 }
 
 # ---- hardened runs ----
@@ -553,7 +675,8 @@ t_official() {
     docker run -d --name "$c" --label "$LABEL" --label claude.adhoc=1 --network none -v "$v":/var/lib/postgresql -e POSTGRES_PASSWORD="$PW" "$OFFICIAL_IMAGE" >/dev/null
     if ! wait_ready "$c"; then not_ok "official: $OFFICIAL_IMAGE initializes the volume"; return; fi
     ok "official: $OFFICIAL_IMAGE initializes the volume"
-    docker exec "$c" psql -XtAq -v ON_ERROR_STOP=1 -U postgres -c "create extension pg_trgm; create table words (w text); insert into words select chr(97 + i % 26) || (i % 97) from generate_series(1, 2000) i; create index on words (w); create index on words using gin (w gin_trgm_ops); create table official (v text); insert into official values ('from-official')" >/dev/null
+    # Text columns on the database default, on an explicit libc collation and on ICU collations.
+    docker exec "$c" psql -XtAq -v ON_ERROR_STOP=1 -U postgres -c "create extension pg_trgm; create table words (w text, l text collate \"en_US.utf8\", i text collate \"en-US-x-icu\"); insert into words select t, t, t from (select chr(97 + i % 26) || (i % 97) as t from generate_series(1, 2000) i) s; create index on words (w); create index on words (l); create index on words (i); create index on words using gin (w gin_trgm_ops); create table official (v text); insert into official values ('from-official')" -c 'create database appdb' >/dev/null
     docker stop -t 30 "$c" >/dev/null
     echo "  official image: $OFFICIAL_IMAGE, $(docker run --rm --network none --label "$LABEL" --entrypoint postgres "$OFFICIAL_IMAGE" --version)"
     local n; n="$(cname)"
@@ -566,20 +689,41 @@ t_official() {
     expect "official: the b-tree and pg_trgm GIN indexes answer queries" "t" \
         sql "$n" "begin; set local enable_seqscan = off; select count(*) > 0 from words where w = 'b1' or w % 'b1'; commit"
     # The official image is Debian (its glibc and ICU), this one Wolfi, and both float: the server
-    # warns only when the version recorded in the data directory differs from what this image
-    # provides, so assert the warning in that case and skip it when the two images agree.
+    # warns only when a version recorded in the data directory differs from what this image
+    # provides, so assert the warnings in that case and skip them when the two images agree.
     local warn mism
-    mism="$(sql "$n" "select count(*) from pg_database where datname in ('postgres', 'template1') and datcollversion is distinct from pg_database_collation_actual_version(oid)")"
+    mism="$(sql "$n" "select count(*) from pg_database where datallowconn and datcollversion is distinct from pg_database_collation_actual_version(oid)")"
     warn="$(docker exec "$n" psql -XtAq -U postgres -c 'select 1' 2>&1 >/dev/null || true)"
     if [ "$mism" -gt 0 ]; then
         check "official: connecting warns about the collation version mismatch" grep -q 'collation version mismatch' <<<"$warn"
+        check "official: CREATE DATABASE fails while template1 is outdated" bash -c \
+            "docker exec '$n' psql -XtAq -U postgres -c 'create database early' 2>&1 | grep -q 'template database \"template1\" has a collation version mismatch'"
     else
         echo "skip - official: this image and $OFFICIAL_IMAGE report the same collation version; no warning to assert"
         check "official: no collation warning when the versions agree" test "${warn#*collation version mismatch}" = "$warn"
     fi
-    check "official: REFRESH COLLATION VERSION leaves no warning" bash -c \
-        "docker exec '$n' psql -XtAq -U postgres -c 'alter database postgres refresh collation version' -c 'alter database template1 refresh collation version' >/dev/null 2>&1; [ -z \"\$(docker exec '$n' psql -XtAq -U postgres -c 'select 1' 2>&1 >/dev/null)\" ]"
-    check "official: REINDEX DATABASE works" sql "$n" 'reindex database postgres'
+    # The README's procedure, in its order: reindex every database, then record the new versions of
+    # the collations and of the database.
+    check "official: reindexdb --all rebuilds every database" docker exec "$n" reindexdb -U postgres --all
+    check "official: the documented refresh runs in every database" bash -c "
+        docker exec '$n' psql -U postgres -XtAc 'SELECT datname FROM pg_database WHERE datallowconn' 2>/dev/null |
+        while IFS= read -r db; do
+          docker exec -i '$n' psql -U postgres -X -q -t -v ON_ERROR_STOP=1 -d \"\$db\" <<'SQL' || exit 1
+SET client_min_messages = warning;
+SELECT format('ALTER COLLATION %s REFRESH VERSION', oid::regcollation) FROM pg_collation WHERE collversion <> pg_collation_actual_version(oid) \\gexec
+SELECT format('ALTER DATABASE %I REFRESH COLLATION VERSION', current_database()) \\gexec
+SQL
+        done"
+    expect "official: no database records an outdated version" "0" \
+        sql "$n" "select count(*) from pg_database where datallowconn and datcollversion is distinct from pg_database_collation_actual_version(oid)"
+    local db
+    for db in postgres template1 appdb; do
+        expect "official: no collation in $db records an outdated version" "0" \
+            sql "$n" "select count(*) from pg_collation where collversion <> pg_collation_actual_version(oid)" -d "$db"
+    done
+    expect "official: queries on the explicit and ICU collations run without a warning" "" bash -c \
+        "docker exec '$n' psql -XtAq -U postgres -c \"select 1 from words where l = 'b1' and i = 'b1' limit 0\" 2>&1"
+    check "official: CREATE DATABASE works" sql "$n" 'create database later'
     expect "official: the data is intact after the reindex" "2000" sql "$n" 'select count(*) from words'
 }
 
@@ -592,9 +736,11 @@ if [ "$TESTS" = all ]; then
     t_features
     t_secrets
     t_initdb_d
+    t_old_layouts
     t_ensure_initdb
     t_pg_cron
     t_percona
+    t_wal_encryption
     t_official
 fi
 finish
