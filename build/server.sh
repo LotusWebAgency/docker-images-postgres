@@ -9,7 +9,8 @@
 # linker flags. src/common records those flags for pg_config, so COPT is filtered out there: pg_config
 # (and every extension built from it) never sees the profile flags.
 # In use mode the number of backend objects gcc found a profile for is written to
-# /usr/share/postgresql/$PG_MAJOR/pgo-profile, and too few of them fail the build.
+# /usr/share/postgresql/$PG_MAJOR/pgo-profile; too few of them, or a compiler that never saw the
+# profile flags, fail the build.
 # Every executable links the amd64 v3 gate through LDFLAGS_EX; shared objects (LDFLAGS_SL) and the
 # extensions never do. The time zone data is Wolfi's tzdata package, installed in the final stage.
 # Needs UARCH and PG_MAJOR in the environment.
@@ -58,6 +59,11 @@ if [ "$mode" = use ]; then
   # without that warning are the ones compiled with the training's counters.
   make "$@" world-bin 2>/tmp/make.err || { cat /tmp/make.err >&2; exit 1; }
   cat /tmp/make.err >&2
+  # Some frontend programs never run in training, so a build that got the profile flags always warns
+  # somewhere. No warning at all means COPT did not reach the compiler, and the count below would
+  # take every object for profiled.
+  grep -q -- '-Wmissing-profile' /tmp/make.err \
+    || { echo "no -Wmissing-profile warning at all: the profile flags did not reach the compiler" >&2; exit 1; }
   objects="$(find src/backend -name '*.o' | wc -l)"
   unprofiled="$(grep -E -- '-W(missing-profile|coverage-mismatch)' /tmp/make.err | grep -c '#src#backend#')" || unprofiled=0
   profiled=$((objects - unprofiled))
