@@ -19,12 +19,21 @@ docker run -d --name db \
   -e POSTGRES_PASSWORD=change-me \
   -v pgdata:/var/lib/postgresql \
   -p 127.0.0.1:5432:5432 \
+  --shm-size=1g --stop-timeout=120 \
   lotuswebagency/postgres:19
 ```
 
 ```sh
 docker exec -it db psql -U postgres -c 'CREATE EXTENSION vector'
 ```
+
+- `--shm-size` (compose: `shm_size`): parallel workers exchange data in `/dev/shm`, which Docker limits
+  to 64 MB. A parallel HNSW index build allocates about `maintenance_work_mem` there, and fails with
+  `could not resize shared memory segment ... No space left on device` once that is larger. Keep the
+  limit above `maintenance_work_mem`.
+- `--stop-timeout` (compose: `stop_grace_period`): `docker stop` kills the server after 10 seconds by
+  default. A busy server's shutdown checkpoint can take longer, and the next start then runs crash
+  recovery.
 
 ## Tags
 
@@ -79,10 +88,11 @@ Every published digest carries an SBOM, max-mode SLSA provenance and a keyless C
   `pgbench` and the rest) come from the same source tree and carry the profile too; the extensions are
   built plain. The arm64 build has no PGO: a profile has to be trained natively, and the arm64 image is
   built under QEMU. The image says which it is in the label `com.lotuswebagency.pgo` (`on` or `off`).
-  In `tests/bench.sh` runs (pgbench select-only and TPC-B, sysbench read-write; three physical cores
-  for the server, data on tmpfs, so CPU-bound), the PGO build did about 10% (sysbench) to 33% (pgbench
-  select-only) more transactions per second than the plain build at 16 clients, and the `-v3` build added
-  little on top of either. Results depend on the workload and the CPU; the method is the script's header.
+  In `tests/bench.sh` runs (three physical cores for the server, data on tmpfs, so CPU-bound, 16
+  clients), the baseline PGO build did 31% more transactions per second than the plain baseline build
+  on pgbench select-only and 9.7% more on sysbench read-write. pgbench is part of the PGO training
+  workload, so the first figure is a best case; sysbench is not. The `-v3` build added little on top
+  of either. Results depend on the workload and the CPU; the method is the script's header.
   `--build-arg PGO=auto|on|off` selects it (default `auto`: on for amd64, off for arm64; `on` fails an
   arm64 build, `off` skips the training).
 - **Extensions** compiled from sha256-pinned upstream release tarballs: pgvector 1.0.0, pg_cron 1.6.8,
@@ -91,7 +101,7 @@ Every published digest carries an SBOM, max-mode SLSA provenance and a keyless C
 - The official `docker-entrypoint.sh` and `docker-ensure-initdb.sh`, forked from
   [docker-library/postgres](https://github.com/docker-library/postgres) (MIT) with `gosu`, `bash`,
   `xz` and `zstd` for `*.sql.xz` / `*.sql.zst` init scripts.
-- The `en_US.UTF-8` glibc locale and `LANG=en_US.utf8`, as upstream.
+- The `en_US.UTF-8` glibc locale and `LANG=en_US.utf8`, as upstream ([other locales](#locales)).
 - No setuid or setgid files, and the busybox applets with no job in a database image (`nc`, `wget`,
   `mount`, `login` and similar) removed.
 
@@ -109,11 +119,18 @@ The contract is the official image's.
 | `POSTGRES_HOST_AUTH_METHOD` | Method of the `host all all all` line in `pg_hba.conf` (default: the `password_encryption` setting, `scram-sha-256`). |
 | `*_FILE` | `POSTGRES_PASSWORD_FILE`, `POSTGRES_USER_FILE`, `POSTGRES_DB_FILE` and `POSTGRES_INITDB_ARGS_FILE` read the value from a file, for Docker secrets. A variable and its `_FILE` together are an error. |
 
+- `PG_MAJOR` is `19` and `PG_VERSION` the PostgreSQL release the server is built on (`19.0`), for
+  scripts written for the official image.
 - `PGDATA` is `/var/lib/postgresql/19/docker`, and the image declares `VOLUME /var/lib/postgresql`.
   Mount your volume at `/var/lib/postgresql`, not at `.../data`.
 - Scripts in `/docker-entrypoint-initdb.d` run once, in name order, when the data directory is empty:
   `*.sql`, `*.sql.gz`, `*.sql.xz`, `*.sql.zst`, and `*.sh` (executed when executable, sourced
   otherwise). Other files are ignored. A failing script stops the initialization.
+- **A failed first start leaves a half-initialized data directory.** If an init script fails, or the
+  container is killed during initialization, the next start (a restart policy does this by itself)
+  finds the directory, skips initialization and serves whatever got that far; the remaining scripts
+  never run. This is the official entrypoint's behavior. Remove the volume, fix the cause and start
+  again.
 - Port 5432, `STOPSIGNAL SIGINT` (fast shutdown), `CMD ["postgres"]`. Anything after the image name is
   passed to `postgres`: `... lotuswebagency/postgres:19 -c max_connections=200`.
 - `listen_addresses = '*'` is set in the sample configuration that `initdb` copies into new data
@@ -123,6 +140,35 @@ The contract is the official image's.
   containers and CI, as upstream.
 - The versioned bin directory `/usr/lib/postgresql/19/bin` exists and is on `PATH`, for
   `pg_upgrade --new-bindir` and scripts written for the Debian image.
+
+For a healthcheck, ask over TCP:
+
+```yaml
+healthcheck:
+  test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres"]
+  interval: 10s
+```
+
+The temporary server that runs the init scripts listens on the unix socket only, so without `-h` the
+container reports healthy before initialization has finished.
+
+### Locales
+
+The image carries the English glibc locales (`en_US.UTF-8` among them), `C.UTF-8` and the ICU
+collations (`de-DE-x-icu` and so on), which need no package. For another glibc locale, add Wolfi's package in a child image:
+
+```dockerfile
+FROM lotuswebagency/postgres:19
+RUN apk add --no-cache glibc-locale-de
+```
+
+A new cluster then takes `POSTGRES_INITDB_ARGS=--locale=de_DE.UTF-8`. An existing one lists the new
+collations after `SELECT pg_import_system_collations('pg_catalog');` in each database.
+
+A new cluster that does not need language-specific ordering can use PostgreSQL's builtin provider:
+`POSTGRES_INITDB_ARGS='--locale-provider=builtin --locale=C.UTF-8'`. It sorts by code point (`Z` before
+`a`), and its collation version does not move with glibc or ICU, so the
+[collation warning](#after-a-collation-change) does not apply to the database default.
 
 The server's socket directory is `/var/run/postgresql`, compiled in as in the Debian image, so `psql`
 and the other client tools reach it with no `PGHOST` set. The image's entrypoint is the official one,
@@ -189,6 +235,40 @@ CREATE TABLE secrets (v text) USING tde_heap;
 
 A key file next to the data is for trying it out: keep production keys in an external key provider,
 since anyone who can read the data directory can read the key file.
+
+**WAL is not encrypted by default.** While `pg_tde.wal_encrypt` is `off`, the WAL carries the rows of
+`tde_heap` tables in plaintext: in `pg_wal`, in archives and in backups. To encrypt it, set a server
+key from a global key provider and turn the setting on (it encrypts WAL on disk, not the replication
+connection: use TLS there):
+
+```sql
+SELECT pg_tde_add_global_key_provider_file('wal-provider', '/var/lib/postgresql/wal-keyring.per');
+SELECT pg_tde_create_key_using_global_key_provider('wal-key', 'wal-provider');
+SELECT pg_tde_set_server_key_using_global_key_provider('wal-key', 'wal-provider');
+ALTER SYSTEM SET pg_tde.wal_encrypt = on;
+```
+
+Then `docker restart db`. WAL written before the restart stays as it was.
+
+From then on every start needs `pg_tde` in `shared_preload_libraries`. Without it the server stops with
+`could not locate a valid checkpoint record`. The data is intact and starts again once the preload is
+back: do not run `pg_resetwal`, which discards WAL the server still needs.
+
+With WAL encryption on, back up with `pg_tde_basebackup`, not `pg_basebackup`. Copy the server's
+`pg_tde` directory into the empty target first; `-E` encrypts the backup's WAL and works with the
+plain format only:
+
+```sh
+docker exec -u postgres db sh -c 'mkdir -m 700 /var/lib/postgresql/backup &&
+  cp -a "$PGDATA/pg_tde" /var/lib/postgresql/backup/ &&
+  pg_tde_basebackup -D /var/lib/postgresql/backup -E'
+```
+
+A restore needs the key provider too (with the file provider, the key files at the same paths), so
+keep the keys, and do not rotate them while a backup runs. WAL archiving needs
+`pg_tde_archive_decrypt` in `archive_command` and `pg_tde_restore_encrypt` in `restore_command`. Some
+tools do not work with encrypted WAL (`pg_receivewal`, Barman among them): see
+[Percona's limitations](https://docs.percona.com/pg-tde/index/tde-limitations.html).
 
 ### pgaudit, pg_stat_monitor and pg_repack
 
@@ -259,20 +339,16 @@ init scripts, the volume at `/var/lib/postgresql`, port 5432 and the stop signal
 ### Reusing an existing data directory
 
 A data directory made by the official Debian image, same major, starts as it is. `tests.sh` does
-exactly this: it initializes a volume with `postgres:19`, then starts this image on it and reads the
-data back.
+exactly this: it initializes a volume with `postgres:19`, then starts this image on it, reads the data
+back and runs the collation steps below.
 
-- **`-alpine` volumes** belong to UID 70, not 999. Started as root (the default), the entrypoint
-  chowns the data directory to 999 and carries on; this needs the `CHOWN` capability (checked by hand,
-  not in `tests.sh`). Started with
-  `--user 999:999`, or with `--cap-drop ALL` and no `CHOWN`, chown it once yourself:
-  `docker run --rm -v pgdata:/var/lib/postgresql --entrypoint chown lotuswebagency/postgres:19 -R 999:999 /var/lib/postgresql`.
-  Alpine's musl libc has no real locale support, so text indexes made there sort differently from
-  glibc: run the `REINDEX` below on every database you bring over.
-- **The collation-version warning.** The official image is Debian 13 with glibc 2.41. This image has
-  currently glibc 2.44. glibc can change the sort order of the `en_US.utf8` locale between releases, and
-  PostgreSQL records the collation version a database was created with. On the first connection to a
-  moved database you may see:
+- **Do not start this image on an `-alpine` data directory: [dump and restore](#dump-and-restore)
+  into a new volume.** Alpine's musl libc sorts text by code point (`Z` before `a`), unlike glibc's
+  `en_US.utf8`, and records no collation version, so nothing warns you. Indexes, range partitions,
+  constraints and materialized views stop matching the data, and a unique key can be stored twice.
+- **The collation-version warning.** The official image is Debian 13 with glibc 2.41. This image
+  currently has glibc 2.44, and ICU versions differ too. PostgreSQL records the version each database and
+  collation was created with. On the first connection to a moved database you may see:
 
   ```text
   WARNING:  database "postgres" has a collation version mismatch
@@ -280,33 +356,86 @@ data back.
   HINT:  Rebuild all objects in this database that use the default collation and run ALTER DATABASE postgres REFRESH COLLATION VERSION, or build PostgreSQL with the right library version.
   ```
 
-  Indexes on text columns that use the database's default (libc) collation may be ordered differently
-  now. Rebuild them, then record the new version, in every database including `template1`:
+  Until `template1` is refreshed, `CREATE DATABASE` fails with
+  `template database "template1" has a collation version mismatch`. Follow
+  [After a collation change](#after-a-collation-change).
+- **Other majors and old layouts.** With a data directory of another major version (17, 18), or a
+  volume mounted at `/var/lib/postgresql/data`, the entrypoint refuses to start, as the official image
+  does. See [Major upgrades](#major-upgrades).
+
+### After a collation change
+
+A newer glibc or ICU can sort text differently, in columns on the database's default collation and in
+columns with an explicit libc or ICU collation. This applies to a data directory moved from the official
+image, and again whenever a rebuild of this image moves glibc or ICU. Keep the application stopped until
+you are done.
+
+Rebuild the indexes, and record the new versions only if that succeeded, because recording them
+silences the warning:
+
+```sh
+docker exec db reindexdb -U postgres --all &&
+docker exec db psql -U postgres -XtAc 'SELECT datname FROM pg_database WHERE datallowconn' |
+while IFS= read -r name; do
+  docker exec -i db psql -U postgres -X -q -v ON_ERROR_STOP=1 -d "$name" <<'SQL' || break
+SET client_min_messages = warning;
+SELECT format('ALTER COLLATION %s REFRESH VERSION', oid::regcollation)
+  FROM pg_collation WHERE collversion <> pg_collation_actual_version(oid) \gexec
+SELECT format('ALTER DATABASE %I REFRESH COLLATION VERSION', current_database()) \gexec
+SQL
+done
+```
+
+If `reindexdb` stops with `could not create unique index`, the table holds duplicates that the outdated
+index let in, and no version was recorded. Find them with index scans off, delete or change the extra
+rows, and run the block again:
+
+```sql
+SET enable_indexscan = off; SET enable_indexonlyscan = off; SET enable_bitmapscan = off;
+SELECT k, count(*) FROM my_table GROUP BY k HAVING count(*) > 1;    -- k: the columns of the index
+```
+
+`reindexdb` locks tables while it works. With `--concurrently` it skips exclusion-constraint indexes:
+rebuild those with `REINDEX INDEX`, without `CONCURRENTLY`
+(`SELECT indexrelid::regclass FROM pg_index WHERE indisexclusion;` lists them).
+
+**Rebuilding indexes does not fix other things that depend on the sort order.** Check every database:
+
+```sql
+-- rows that are now in the wrong partition (range partitions on text)
+SELECT format('SELECT %L AS partition, count(*) FROM ONLY %s WHERE NOT (%s)',
+              oid::regclass, oid::regclass, pg_get_partition_constraintdef(oid))
+  FROM pg_class
+ WHERE relispartition AND relkind = 'r' AND pg_get_partition_constraintdef(oid) IS NOT NULL \gexec
+-- rows that no longer satisfy a CHECK constraint
+SELECT format('SELECT %L AS constraint, count(*) FROM %s WHERE NOT (%s)',
+              conname, conrelid::regclass, pg_get_expr(conbin, conrelid))
+  FROM pg_constraint WHERE contype = 'c' AND conrelid <> 0 \gexec
+```
+
+- A partitioned table with misplaced rows has to be reloaded, here for a table `my_table`. If a
+  statement fails (a foreign key that references the table, generated or identity columns, duplicate
+  keys), nothing changes; read the error.
 
   ```sql
-  REINDEX DATABASE mydb;
-  ALTER DATABASE mydb REFRESH COLLATION VERSION;
-  ALTER DATABASE template1 REFRESH COLLATION VERSION;
+  BEGIN;
+  CREATE TEMP TABLE reload ON COMMIT DROP AS SELECT * FROM my_table;
+  TRUNCATE my_table;
+  INSERT INTO my_table SELECT * FROM reload;
+  COMMIT;
   ```
 
-  `REINDEX DATABASE` locks tables while it works. To limit locking, reindex user tables one at a time
-  with `REINDEX TABLE CONCURRENTLY ...`; the system catalogs need `REINDEX SYSTEM`, which cannot run
-  concurrently. Databases that only use the `C` or `POSIX` collation, or the builtin provider, are not
-  affected. The same warning can come back on any database after a rebuild that moves glibc to a newer
-  release, and the same fix applies. ICU floats weekly too: a database or collation that uses the ICU
-  provider records an ICU version and warns the same way after a rebuild that moves ICU, with the same
-  `REINDEX` and `REFRESH COLLATION VERSION` fix. If the official image and this one happen to carry the
-  same versions, there is no warning.
-- **Other majors.** A data directory of another major version (17, 18) does not start; the entrypoint
-  refuses it, as the official image does. See [Major upgrades](#major-upgrades).
+- Rows that fail a `CHECK` have to be corrected.
+- In columns of your own range types over text, look for values with `lower(r) > upper(r)`.
+- `REFRESH MATERIALIZED VIEW` every materialized view that sorts or compares text.
 
 ### Differences
 
 - **Extra extensions.** `vector`, `pg_cron`, `pg_tde`, `pg_stat_monitor`, `pgaudit`, `pg_repack` and
   `wal2json` are installed. The official image has none of them.
 - **No LLVM JIT.** The server is built without JIT and the image carries no LLVM, so
-  `pg_jit_available()` is false and `jit` is off. Queries that the official image would JIT compile
-  run interpreted.
+  `pg_jit_available()` is false. `jit` is off by default in PostgreSQL 19, in the official image too;
+  turning it on has no effect here.
 - **Percona's patches.** The server is Percona Server for PostgreSQL, which is PostgreSQL plus
   Percona's patch set, which pg_tde needs ([pg_tde documentation](https://docs.percona.com/pg-tde/)).
   Behavior of an ordinary database is PostgreSQL's.
@@ -332,23 +461,94 @@ data back.
 
 ## Major upgrades
 
-This image carries PostgreSQL 19 only, and PostgreSQL does not read a data directory of an older major.
-As with the official image, the options are:
+This image carries PostgreSQL 19 only, and PostgreSQL does not read a data directory of an older
+major. Take a backup first, and keep the application stopped until the move is finished.
 
-- **Dump and restore.** Dump from the old container, restore into a new volume on this image:
+### Dump and restore
 
-  ```sh
-  docker exec old-db pg_dumpall -U postgres | docker exec -i new-db psql -U postgres
-  ```
+The simple path, and the only one for an `-alpine` data directory (of any major, 19 included). Leave
+`old-db` running and restore into a new, empty volume:
 
-  Start `new-db` on an empty volume first, with the same `POSTGRES_PASSWORD`. Role passwords and
-  extensions travel in the dump; extensions the old image did not have must be created by you.
-- **`pg_upgrade`.** It needs the old and the new binaries side by side, which neither image has. Run
-  it in a container that carries both (build one from the old image plus this image's
-  `/usr/lib/postgresql/19/bin`, or use a third-party "postgres-upgrade" image), with the old data
-  directory and a new one on the same filesystem so `--link` works. Mounting a single volume at
-  `/var/lib/postgresql` (`.../18/docker`, `.../19/docker`) is what makes that possible. Check
-  the result with `ANALYZE` and the collation notes above: moving from Debian to Wolfi changes glibc.
+```sh
+docker run -d --name new-db -e POSTGRES_PASSWORD=change-me -v pg19_new:/var/lib/postgresql lotuswebagency/postgres:19 &&
+until docker exec new-db pg_isready -h 127.0.0.1 -q; do sleep 1; done &&
+docker exec old-db pg_dumpall -U postgres --load-via-partition-root > all.sql &&
+docker exec -i new-db psql -X -q -U postgres < all.sql > /dev/null 2> restore.log
+grep -A1 ERROR restore.log
+```
+
+- `role "postgres" already exists` is expected. Read every other error: the restore goes on after
+  one. A value that was valid under the old sort order (a text range, a `CHECK`) can be refused, and
+  then its table stays empty; correct it on the old server and start over with an empty volume.
+- `--load-via-partition-root` lets the new server pick the partition of each row. Without it, rows
+  that sort into another partition under the new collation are refused.
+- The extensions the old databases use have to exist in this image.
+- Role passwords travel in the dump. A password stored as MD5 does not work with the new cluster's
+  `scram-sha-256` rule in `pg_hba.conf`: set it again with `ALTER ROLE name PASSWORD '...'`.
+  `SELECT rolname FROM pg_authid WHERE rolpassword LIKE 'md5%';` lists these roles.
+
+### pg_upgrade
+
+For Debian data directories. `pg_upgrade` needs the old and the new binaries side by side. This image
+has no apt and its binaries do not run on Debian, so upgrade with Debian's binaries in the official
+`postgres:19` image, then start this image on the result. The data is copied: the old volume stays as
+it is, and the new one needs as much space again.
+
+Every extension installed in the old cluster has to exist in this image
+(`SELECT extname FROM pg_extension;` in each database): drop the others first. The upgrade would
+succeed with Debian's packages, and this image would then fail on them with `could not access file`.
+
+For a `postgres:18` volume named `pgdata`:
+
+```sh
+docker stop -t 120 old-db &&
+docker volume create pg19_new &&
+docker run --rm -i -e OLD=18 -v pgdata:/old -v pg19_new:/var/lib/postgresql postgres:19 bash -s <<'EOF' &&
+{
+set -euo pipefail
+old=/old/$OLD/docker
+[ ! -f /old/PG_VERSION ] || old=/old    # a postgres:17 volume has the data at its root
+[ "$(cat "$old/PG_VERSION" 2>/dev/null)" = "$OLD" ] ||
+  { echo "no PostgreSQL $OLD data in the old volume: check OLD and the volume name" >&2; exit 1; }
+[ ! -e "$old/postmaster.pid" ] ||
+  { echo "the old server is running or was not shut down cleanly: start it and stop it again" >&2; exit 1; }
+[ ! -e "$PGDATA/PG_VERSION" ] ||
+  { echo "the new volume is not empty: remove it and run again" >&2; exit 1; }
+apt-get update
+# For each non-contrib extension in use, add its package for both versions (postgresql-18-pgvector
+# postgresql-19-pgvector).
+apt-get install -y --no-install-recommends postgresql-$OLD
+opts=
+[ "$(/usr/lib/postgresql/$OLD/bin/pg_controldata "$old" | awk '/checksum version/ {print $NF}')" != 0 ] ||
+  opts=--no-data-checksums
+install -d -o postgres -g postgres -m 700 "$PGDATA"
+cd /tmp
+gosu postgres initdb -D "$PGDATA" -U postgres $opts
+gosu postgres pg_upgrade -b /usr/lib/postgresql/$OLD/bin -B /usr/lib/postgresql/19/bin \
+  -d "$old" -D "$PGDATA" -U postgres
+cp "$old/pg_hba.conf" "$PGDATA/"
+} < /dev/null
+EOF
+docker run -d --name db -v pg19_new:/var/lib/postgresql lotuswebagency/postgres:19
+```
+
+- For `postgres:17` (volume mounted at `/var/lib/postgresql/data`), set `OLD=17`.
+- `-U postgres` is the old cluster's superuser: use your `POSTGRES_USER` if you set one.
+- **If a step fails, nothing is started.** Before you run the block again, remove the new volume, and
+  only that one: `docker volume rm pg19_new`. `pgdata` is your data.
+- After a kill or a crash the old directory still has its `postmaster.pid` and is refused: start the
+  old server, then stop it with `docker stop -t 120`.
+- Settings in `postgresql.conf` and from `ALTER SYSTEM` are not carried over; apply them again.
+
+Before the application connects, follow [After a collation change](#after-a-collation-change) (the
+data was last indexed with Debian's glibc), then rebuild the statistics:
+
+```sh
+docker exec db vacuumdb -U postgres --all --analyze-in-stages --missing-stats-only
+docker exec db vacuumdb -U postgres --all --analyze-only
+```
+
+For pgvector, run `ALTER EXTENSION vector UPDATE` in each database that has it.
 
 ## Hardened runs
 
@@ -359,6 +559,7 @@ official image does: the data volume and a tmpfs at `/var/run/postgresql`.
 docker run -d --name db --user 999:999 \
   --read-only --cap-drop ALL --security-opt no-new-privileges \
   --tmpfs /var/run/postgresql:rw,nosuid,nodev,noexec,uid=999,gid=999,mode=3777 \
+  --shm-size=1g --stop-timeout=120 \
   -v pgdata:/var/lib/postgresql \
   -e POSTGRES_PASSWORD=change-me \
   lotuswebagency/postgres:19
@@ -379,6 +580,11 @@ services:
     user: "999:999"
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
+    shm_size: 1gb
+    stop_grace_period: 2m
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres"]
+      interval: 10s
     tmpfs:
       - /var/run/postgresql:rw,nosuid,nodev,noexec,uid=999,gid=999,mode=3777
     volumes:
@@ -397,7 +603,8 @@ Secret files must be readable by UID 999 (mode `0444` or owned by 999).
 
 ## Tests
 
-`tests.sh` takes the image under test in `IMAGE` and never builds one. It runs on a Docker host:
+`tests.sh` takes the image under test in `IMAGE` and never builds one. It runs on a Docker host with
+`jq`:
 
 ```sh
 docker buildx build --load --build-arg KIT_REF="$(cat kit/KIT_REF)" -t postgres:test .
@@ -410,8 +617,11 @@ IMAGE=postgres:test ./tests.sh
 It checks:
 
 - the image contract: `PGDATA`, `VOLUME`, `STOPSIGNAL`, port, UID 999, directory modes, no setuid
-  files, labels (including `com.lotuswebagency.kit-ref` against `kit/KIT_REF` and
+  files, `PG_VERSION`, labels (including `com.lotuswebagency.kit-ref` against `kit/KIT_REF` and
   `com.lotuswebagency.pgo`, which must be `on` for amd64 and `off` for arm64);
+- PGO itself: in an `on` build, more than 700 backend objects were compiled with the training profile
+  (the count is in `/usr/share/postgresql/19/pgo-profile`), and `pg_config` reports no profile flags;
+- the component list in `/usr/share/sbom/postgres.cdx.json` against the Dockerfile pins;
 - the build: `postgres --version` and `SELECT version()` name Percona Server for PostgreSQL at the
   pinned version, `pg_config --configure` has the options above, pgvector at the pinned
   version, and the x86-64-v3 gate in every executable of a `-v3` image (`UARCH=v3`) and in none of a
@@ -419,7 +629,9 @@ It checks:
 - first start with `POSTGRES_PASSWORD`, `POSTGRES_USER`, `POSTGRES_DB`, `POSTGRES_INITDB_ARGS` and the
   `*_FILE` variants, SCRAM password verification, locale and collation import, `PGDATA` ownership;
 - `/docker-entrypoint-initdb.d` scripts (`.sql`, `.sh` executable and sourced, `.sql.gz`, `.sql.xz`,
-  `.sql.zst`), a failing script, `docker-ensure-initdb.sh`;
+  `.sql.zst`), a failing script, the restart after it and the fresh start that fixes it,
+  `docker-ensure-initdb.sh`;
+- the refusal of old layouts: a volume at `/var/lib/postgresql/data` and another major's directory;
 - `docker stop` (SIGINT, exit 0), restart and recreate on the same volume;
 - `CREATE EXTENSION` for `vector`, `pg_trgm` and every other extension in the image, the pgvector
   version, an HNSW index, pg_cron without and with the preload, and a job that runs;
@@ -427,10 +639,14 @@ It checks:
   pg_tde and pg_repack at the pinned versions; an encrypted `tde_heap` table with a file key provider
   whose plaintext is absent from its relation file; a query in `pg_stat_monitor`; the pgaudit `AUDIT`
   line; `pg_repack -t`; and a wal2json logical slot returning JSON;
+- pg_tde WAL encryption: an encrypted table's rows are readable in `pg_wal` while
+  `pg_tde.wal_encrypt` is off and not once it is on, and a `pg_tde_basebackup -E` backup starts;
 - the read-only runs above, as UID 999 with no capability and as root with the four;
-- a data directory initialized by `postgres:19`, including the collation warning (asserted when the two images' versions differ) and its fix;
+- a data directory initialized by `postgres:19` with text on the default, libc and ICU collations:
+  the warning and the failing `CREATE DATABASE` (asserted when the two images' versions differ), and
+  the documented fix;
 - first start with `PGHOST` set in the environment, `POSTGRES_HOST_AUTH_METHOD=trust`,
-  `POSTGRES_INITDB_WALDIR` and `--locale=C.UTF-8`;
+  `POSTGRES_INITDB_WALDIR`, `--locale=C.UTF-8` and the builtin provider;
 - `gss` and `pam` lines in `pg_hba.conf`, and a server started with `io_method=io_uring` (skipped on a
   host without io_uring and under emulation);
 - named time zones from the system tzdata.

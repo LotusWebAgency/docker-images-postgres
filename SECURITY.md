@@ -16,11 +16,11 @@ Every build (pull request, merge to `main`, weekly rebuild) runs the shared pipe
 [LotusWebAgency/docker-images-workflows](https://github.com/LotusWebAgency/docker-images-workflows):
 
 - `tests.sh` runs against the built image. Publishing waits for it.
-- A Trivy scan fails the build on any fixable CRITICAL or HIGH finding before an image can
-  be published. Two further gates fail on any finding in CISA's Known Exploited
-  Vulnerabilities catalog, fixable or not, and on AGPL-licensed packages. Findings accepted
-  rather than fixed are recorded in a root `.trivyignore` with a reason and an expiry date.
-  None are accepted at the moment.
+- A Trivy scan fails the build on any fixable CRITICAL or HIGH finding in the image's Wolfi
+  packages before an image can be published (see [Boundaries](#boundaries) for what it cannot see).
+  Two further gates fail on any finding in CISA's Known Exploited Vulnerabilities catalog, fixable or
+  not, and on AGPL-licensed packages. Findings accepted rather than fixed are recorded in a root
+  `.trivyignore` with a reason and an expiry date. None are accepted at the moment.
 - `kit/elf-audit.sh` audits every ELF file in the image: the server, the client tools and the
   extensions must be PIE with full RELRO, BIND_NOW, a non-executable stack and CET (and BTI or PAC on
   arm64), with no RPATH; it also fails on setuid or setgid files.
@@ -35,11 +35,12 @@ Every build (pull request, merge to `main`, weekly rebuild) runs the shared pipe
 Verify what you pulled:
 
 ```sh
-# The signing identity is the shared build workflow; the second flag ties it to this repo.
+# The signing identity is the shared build workflow; the other flags tie it to this repo's main branch.
 cosign verify \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
   --certificate-identity-regexp '^https://github\.com/LotusWebAgency/docker-images-workflows/\.github/workflows/build-image\.yml@' \
   --certificate-github-workflow-repository LotusWebAgency/docker-images-postgres \
+  --certificate-github-workflow-ref refs/heads/main \
   lotuswebagency/postgres:latest
 ```
 
@@ -70,6 +71,13 @@ which float within their majors. Pin the version tag or a digest if you need fix
 
 ## Boundaries
 
+- **Trivy does not see what is compiled here.** It matches package databases, so it covers the Wolfi
+  apk packages only, not the server and contrib, pgvector, pg_cron, pg_tde, libkmip, pg_stat_monitor,
+  pgaudit, pg_repack or wal2json: a green scan says nothing about them. We follow their advisories by
+  hand in release passes ([PostgreSQL security releases](https://www.postgresql.org/support/security/),
+  [Percona's release notes](https://docs.percona.com/postgresql/) and each extension's upstream
+  releases) and ship a fix as a new pin. Their versions and source hashes are listed in
+  `/usr/share/sbom/postgres.cdx.json`, which the published SBOM includes.
 - **The server is built from Percona's source, not from a distribution package.** Percona Server for
   PostgreSQL 19.0.1 (the `PSP-19.0.1` tag of `percona/postgres`), contrib and the extensions are
   compiled here with the kit's flags; the libraries they link (OpenSSL, ICU, libxml2, LDAP and so on)

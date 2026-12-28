@@ -15,8 +15,9 @@ by `postgres:19` starts as it is, and the tests prove it on every build.
   `SELECT version()` reports `PostgreSQL 19.0 - Percona Server for PostgreSQL 19.0.1`.
 - **PGO on amd64.** The server, contrib, libpq and the client tools are compiled with a profile
   trained during the build on the core regression suite and `pgbench`; extensions are not profiled.
-  arm64 is built without PGO. In the repository's `tests/bench.sh` runs the PGO build did about 10 to 33%
-  more transactions per second than the plain build at 16 clients, depending on the workload; `-v3`
+  arm64 is built without PGO. In the repository's `tests/bench.sh` runs (16 clients, CPU-bound) the
+  baseline PGO build did 31% more transactions per second than the plain one on pgbench select-only,
+  a workload the training repeats, and 9.7% more on sysbench read-write, which it does not; `-v3`
   added little. The label `com.lotuswebagency.pgo` says `on` or `off`.
 - **Extensions.** Compiled from sha256-pinned sources, none preloaded by default, as upstream:
 
@@ -34,8 +35,11 @@ by `postgres:19` starts as it is, and the tests prove it on every build.
   `postgres_fdw`).
 - **Hardened.** No setuid or setgid files, no apt, a smaller userland. Tested with `--read-only` and
   `--cap-drop ALL`, as UID 999 with no capability, or as root with four.
-- **Verifiable.** Trivy-gated (no fixable HIGH or CRITICAL findings), Cosign-signed, with an SBOM and
-  SLSA provenance. Rebuilt weekly on a digest-pinned Wolfi base; the server is not a Wolfi package. `linux/amd64` and `linux/arm64`.
+- **Verifiable.** Cosign-signed, with an SBOM and SLSA provenance. Trivy gates publishing on fixable
+  HIGH and CRITICAL findings in the Wolfi packages only: it cannot see the server or the extensions
+  compiled here (their versions are in the SBOM and their advisories are followed by hand, see
+  [SECURITY.md](https://github.com/LotusWebAgency/docker-images-postgres/blob/main/SECURITY.md)).
+  Rebuilt weekly on a digest-pinned Wolfi base. `linux/amd64` and `linux/arm64`.
 - **Smaller.** About 130 MB, against about 480 MB for the Debian image.
 
 [GitHub](https://github.com/LotusWebAgency/docker-images-postgres) ·
@@ -49,6 +53,7 @@ docker run -d --name db \
   -e POSTGRES_PASSWORD=change-me \
   -v pgdata:/var/lib/postgresql \
   -p 127.0.0.1:5432:5432 \
+  --shm-size=1g --stop-timeout=120 \
   lotuswebagency/postgres:19
 
 docker exec -it db psql -U postgres -c 'CREATE EXTENSION vector'
@@ -56,6 +61,12 @@ docker exec -it db psql -U postgres -c 'CREATE EXTENSION vector'
 
 Mount the volume at `/var/lib/postgresql`, not at `.../data`: the data lives in
 `/var/lib/postgresql/19/docker`, as in the official image since 18.
+
+Docker's 64 MB `/dev/shm` is too small for a parallel HNSW index build with a larger
+`maintenance_work_mem` (`--shm-size`), and its 10-second stop timeout can cut off a shutdown checkpoint
+(`--stop-timeout`). If an init script fails or the first start is killed, the next start serves the
+half-initialized data: remove the volume and start again. Healthchecks use
+`pg_isready -h 127.0.0.1`, so that the init-time server does not count as ready.
 
 ## Tags
 
@@ -89,30 +100,25 @@ CREATE EXTENSION pg_cron;
 SELECT cron.schedule('nightly-vacuum', '0 3 * * *', 'VACUUM');
 ```
 
-pg_tde also needs a key provider before its first encrypted table (`USING tde_heap`); see
-[Percona's pg_tde documentation](https://docs.percona.com/pg-tde/). wal2json needs
+pg_tde also needs a key provider before its first encrypted table (`USING tde_heap`), and leaves the
+WAL in plaintext until `pg_tde.wal_encrypt` is on: see
+[pg_tde](https://github.com/LotusWebAgency/docker-images-postgres#pg_tde). wal2json needs
 `-c wal_level=logical -c output_plugin_libraries=wal2json`. The
 [full documentation](https://github.com/LotusWebAgency/docker-images-postgres#extensions) has examples for each.
 
 ## Coming from `postgres:19`
 
-- **Same UID 999** as the Debian tags. The `-alpine` tags use UID 70: started as root, the entrypoint
-  chowns an Alpine data directory for you; with `--user 999:999` or without the `CHOWN` capability,
-  `chown -R 999:999` it first. Alpine's musl sorts text differently from glibc, so `REINDEX` after
-  moving.
-- **Collation-version warning.** `postgres:19` is Debian 13 (glibc 2.41); this image currently has glibc 2.44.
-  On a database moved from the official image you may see `database "..." has a collation version
-  mismatch`. Rebuild the text indexes, then record the new version:
-
-  ```sql
-  REINDEX DATABASE mydb;
-  ALTER DATABASE mydb REFRESH COLLATION VERSION;
-  ALTER DATABASE template1 REFRESH COLLATION VERSION;
-  ```
-
-  ICU floats weekly too: a database or collation on the ICU provider warns the same way after a
-  rebuild that moves ICU, with the same fix. If the two images carry the same versions, there is no
-  warning.
+- **Same UID 999** as the Debian tags.
+- **`-alpine` data directories: dump and restore, do not start this image on one.** Alpine's musl
+  sorts text differently from glibc and records no collation version, so indexes, range partitions and
+  constraints silently stop matching the data.
+- **Collation-version warning.** `postgres:19` is Debian 13 (glibc 2.41); this image currently has
+  glibc 2.44, and ICU differs too. On a database moved from the official image you may see
+  `database "..." has a collation version mismatch`, and `CREATE DATABASE` fails until `template1` is
+  refreshed. With the application stopped, rebuild the indexes, record the new versions only if that
+  succeeded, and check range partitions, `CHECK` constraints and materialized views, which a reindex
+  does not fix: [steps](https://github.com/LotusWebAgency/docker-images-postgres#after-a-collation-change).
+  A later rebuild that moves glibc or ICU can bring the warning back.
 - **No LLVM JIT** (the server is built without it, `jit` is off), **no NLS** (messages are English
   only), no systemd, SELinux or DTrace support, **no `nss_wrapper`** (use `--user 999:999`, not an
   arbitrary UID, for the first start), and no apt: a `FROM postgres` Dockerfile that runs
@@ -120,8 +126,9 @@ pg_tde also needs a key provider before its first encrypted table (`USING tde_he
   Wolfi's PostgreSQL prefix). GSSAPI, PAM, liburing, libcurl, libnuma, ICU, LDAP and the system tzdata
   are built in, as in the official image; `io_method=io_uring` needs a seccomp profile that allows
   io_uring (Docker's default blocks it).
-- **Major upgrades** are dump and restore (`pg_dumpall | psql`) or `pg_upgrade` with both binaries
-  in one container, as with the official image.
+- **Major upgrades** (from 17 or 18) are dump and restore (`pg_dumpall | psql`), or `pg_upgrade` with
+  Debian's binaries in the `postgres:19` image and then this image on the result
+  ([steps](https://github.com/LotusWebAgency/docker-images-postgres#major-upgrades)).
 
 The full list of differences and the upgrade steps are in the
 [README](https://github.com/LotusWebAgency/docker-images-postgres#coming-from-postgres19).
