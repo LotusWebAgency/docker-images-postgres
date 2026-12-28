@@ -156,6 +156,12 @@ sbom_check() {
     [ "$got" = "$want" ]
 }
 
+# readme_block <first line>: the README's shell block that starts with that line, so the documented
+# commands are the tested ones. Lines in a list item are indented by two spaces.
+readme_block() {
+    awk -v first="$1" '{ sub(/^  /, "") } $0 == first { p = 1 } p && /^```/ { exit } p' README.md
+}
+
 # ---- image contract: metadata, files and users, no server ----
 contract() {
     local sh=(docker run --rm --network none --label "$LABEL" --entrypoint sh "$IMAGE" -c)
@@ -338,7 +344,7 @@ EOS
     chmod 644 "$f"/*
     v="$(volume)"; b="$(cname)"
     check "initdb.d: a failing script stops initialization (non-zero exit)" bash -c \
-        "! docker run --name '$b' --label '$LABEL' --label claude.adhoc=1 --network none -e POSTGRES_PASSWORD=x -v '$v':/var/lib/postgresql -v '$f':/docker-entrypoint-initdb.d:ro '$IMAGE' >/dev/null 2>&1"
+        "rc=0; timeout -k 10 120 docker run --name '$b' --label '$LABEL' --label claude.adhoc=1 --network none -e POSTGRES_PASSWORD=x -v '$v':/var/lib/postgresql -v '$f':/docker-entrypoint-initdb.d:ro '$IMAGE' >/dev/null 2>&1 || rc=\$?; [ \$rc != 0 ] && [ \$rc != 124 ] && [ \$rc != 137 ]"
     docker start "$b" >/dev/null
     if ! wait_ready "$b"; then not_ok "initdb.d: the next start accepts the half-initialized data directory"; return; fi
     ok "initdb.d: the next start accepts the half-initialized data directory"
@@ -357,7 +363,7 @@ EOS
 # refused <label> <volume> <mount point> <path named in the error>
 refused() {
     local what="$1" v="$2" mnt="$3" path="$4" out rc=0
-    out="$(docker run --rm --network none --label "$LABEL" -e POSTGRES_PASSWORD="$PW" -v "$v":"$mnt" "$IMAGE" 2>&1)" || rc=$?
+    out="$(timeout -k 10 120 docker run --rm --network none --label "$LABEL" -e POSTGRES_PASSWORD="$PW" -v "$v":"$mnt" "$IMAGE" 2>&1)" || rc=$?
     if [ "$rc" = 1 ] && grep -qF 'appears to be PostgreSQL data in' <<<"$out" && grep -qF "$path" <<<"$out"; then
         ok "$what"
     else
@@ -657,6 +663,47 @@ t_readonly() {
     check "read-only: a root restart with the four capabilities" restart "$c2"
 }
 
+# ---- the README's pg_upgrade block stops before it changes or starts anything ----
+# upgrade_refused <label> <expected message> <OLD> <stop target> <old volume> <new volume>
+upgrade_refused() {
+    local what="$1" message="$2" old="$3" stop="$4" from="$5" to="$6" new steps out rc=0
+    new="$(cname)"
+    steps="$(readme_block 'docker stop -t 120 old-db &&' | sed \
+        -e "s/ old-db / $stop /" -e "s/-e OLD=18 /--label $LABEL -e OLD=$old /" -e "s/-v pgdata:/-v $from:/" \
+        -e "s/volume create pg19_new /volume create $to /" -e "s/-v pg19_new:/-v $to:/g" \
+        -e "s|postgres:19 bash |$OFFICIAL_IMAGE bash |" \
+        -e "s|--name db |--name $new --label $LABEL |" -e "s|lotuswebagency/postgres:19\$|$IMAGE|")"
+    out="$(timeout -k 10 120 bash -c "$steps" 2>&1)" || rc=$?
+    if [ "$rc" != 0 ] && [ "$rc" != 124 ] && grep -qF "$message" <<<"$out" &&
+        ! docker container inspect "$new" >/dev/null 2>&1; then
+        ok "$what"
+    else
+        not_ok "$what"; echo "  exit $rc: $(tail -n 5 <<<"$out")" >&2
+    fi
+}
+t_upgrade_guards() {
+    if ! docker image inspect "$OFFICIAL_IMAGE" >/dev/null 2>&1; then
+        not_ok "upgrade: $OFFICIAL_IMAGE is not available"
+        return
+    fi
+    local from to stopped
+    stopped="$(cname)"
+    docker create --name "$stopped" --label "$LABEL" --entrypoint true "$IMAGE" >/dev/null
+    from="$(volume)"; to="$(volume)"
+    seed "$from" 18/docker 18
+    upgrade_refused "upgrade: a failed docker stop ends the block" "No such container" 18 "$(cname)" "$from" "$to"
+    upgrade_refused "upgrade: a wrong OLD is refused" "no PostgreSQL 16 data in the old volume" 16 "$stopped" "$from" "$to"
+    upgrade_refused "upgrade: an empty old volume is refused" "no PostgreSQL 18 data in the old volume" 18 "$stopped" "$(volume)" "$to"
+    docker run --rm --network none --label "$LABEL" -v "$from":/w --entrypoint sh "$IMAGE" -c 'echo 1 > /w/18/docker/postmaster.pid'
+    upgrade_refused "upgrade: a running or uncleanly stopped old server is refused" "the old server is running" 18 "$stopped" "$from" "$to"
+    expect "upgrade: nothing was written to the new volume" "" \
+        docker run --rm --network none --label "$LABEL" -v "$to":/w --entrypoint sh "$IMAGE" -c 'find /w -name PG_VERSION'
+    from="$(volume)"
+    seed "$from" 18/docker 18
+    seed "$to" 19/docker 19
+    upgrade_refused "upgrade: a rerun on a non-empty new volume is refused" "the new volume is not empty" 18 "$stopped" "$from" "$to"
+}
+
 # ---- a data directory created by the official image ----
 t_official() {
     # The floating official tag comes from Docker Hub: retry with backoff before failing.
@@ -702,18 +749,20 @@ t_official() {
         echo "skip - official: this image and $OFFICIAL_IMAGE report the same collation version; no warning to assert"
         check "official: no collation warning when the versions agree" test "${warn#*collation version mismatch}" = "$warn"
     fi
-    # The README's procedure, in its order: reindex every database, then record the new versions of
-    # the collations and of the database.
-    check "official: reindexdb --all rebuilds every database" docker exec "$n" reindexdb -U postgres --all
-    check "official: the documented refresh runs in every database" bash -c "
-        docker exec '$n' psql -U postgres -XtAc 'SELECT datname FROM pg_database WHERE datallowconn' 2>/dev/null |
-        while IFS= read -r db; do
-          docker exec -i '$n' psql -U postgres -X -q -t -v ON_ERROR_STOP=1 -d \"\$db\" <<'SQL' || exit 1
-SET client_min_messages = warning;
-SELECT format('ALTER COLLATION %s REFRESH VERSION', oid::regcollation) FROM pg_collation WHERE collversion <> pg_collation_actual_version(oid) \\gexec
-SELECT format('ALTER DATABASE %I REFRESH COLLATION VERSION', current_database()) \\gexec
-SQL
-        done"
+    # The README's procedure, as written there. First with a unique index that cannot be rebuilt:
+    # duplicates that got in behind the index's back (the catalog update stands in for an index the
+    # new sort order no longer matches). Nothing may be recorded then.
+    local steps recorded="select string_agg(datname || ' ' || datcollversion, ',' order by datname) from pg_database"
+    steps="$(readme_block 'docker exec db reindexdb -U postgres --all &&' |
+        sed -e "s/docker exec db /docker exec $n /" -e "s/docker exec -i db /docker exec -i $n /")"
+    sql "$n" "create table dup (k text primary key); insert into dup values ('a'); update pg_index set indisready = false, indisvalid = false where indexrelid = 'dup_pkey'::regclass" -d appdb >/dev/null
+    sql "$n" "insert into dup values ('a'); update pg_index set indisready = true, indisvalid = true where indexrelid = 'dup_pkey'::regclass" -d appdb >/dev/null
+    local before; before="$(sql "$n" "$recorded")"
+    check "official: the documented steps fail on a unique index that cannot be rebuilt" bash -c \
+        '! bash -c "$1"' sh "$steps"
+    expect "official: and record no new collation version" "$before" sql "$n" "$recorded"
+    sql "$n" "set enable_indexscan = off; set enable_indexonlyscan = off; set enable_bitmapscan = off; delete from dup a using dup b where a.k = b.k and a.ctid > b.ctid" -d appdb >/dev/null
+    check "official: the documented steps succeed once the duplicates are gone" bash -c "$steps"
     expect "official: no database records an outdated version" "0" \
         sql "$n" "select count(*) from pg_database where datallowconn and datcollversion is distinct from pg_database_collation_actual_version(oid)"
     local db
@@ -742,5 +791,6 @@ if [ "$TESTS" = all ]; then
     t_percona
     t_wal_encryption
     t_official
+    t_upgrade_guards
 fi
 finish
