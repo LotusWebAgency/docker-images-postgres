@@ -225,6 +225,11 @@ RUN set -eux; \
     install -D -m 644 /src/wal2json/LICENSE /out/licenses/wal2json/LICENSE; \
     rm -rf /src/wal2json
 
+# --- component list ---
+# What was compiled here, for the SBOM attestation (build/sbom.sh).
+RUN --mount=type=bind,source=build/sbom.sh,target=/usr/local/lib/build/sbom.sh \
+    sh /usr/local/lib/build/sbom.sh /out/sbom/postgres.cdx.json
+
 # --- install tree ---
 # Headers, PGXS and static libraries are for building extensions, not for running them. runtime-dependencies
 # lists every library the tree needs as `so:` names for `apk add`, minus the ones it ships itself.
@@ -243,6 +248,7 @@ RUN set -eux; \
 FROM ${WOLFI_IMAGE} AS runtime
 ARG WOLFI_IMAGE
 ARG PG_MAJOR
+ARG PSP_VERSION
 ARG UARCH
 LABEL org.opencontainers.image.title="postgres" \
       org.opencontainers.image.description="PostgreSQL 19 built from Percona Server for PostgreSQL source on Wolfi, with pgvector, pg_cron, pg_tde, pg_stat_monitor, pgaudit, pg_repack, wal2json and contrib; a drop-in for the official postgres image." \
@@ -277,6 +283,7 @@ RUN addgroup -g 999 -S postgres \
 COPY --from=build /usr/lib/postgresql/${PG_MAJOR} /usr/lib/postgresql/${PG_MAJOR}
 COPY --from=build /usr/share/postgresql/${PG_MAJOR} /usr/share/postgresql/${PG_MAJOR}
 COPY --from=build /out/licenses /usr/share/licenses
+COPY --from=build /out/sbom /usr/share/sbom
 RUN mkdir -p /etc/ld.so.conf.d \
     && echo "/usr/lib/postgresql/${PG_MAJOR}/lib" > /etc/ld.so.conf.d/postgresql.conf \
     && ldconfig \
@@ -293,8 +300,10 @@ RUN b=/usr/lib/postgresql/${PG_MAJOR}/bin; \
         [ -e "/usr/bin/$t" ] || ln -s "$b/$t" "/usr/bin/$t"; \
     done
 
+# PG_VERSION is the PostgreSQL release the server is built on, as the official -alpine images set it.
 ENV LANG=en_US.utf8 \
     PG_MAJOR=19 \
+    PG_VERSION=${PSP_VERSION%.*} \
     PGDATA=/var/lib/postgresql/19/docker \
     PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/lib/postgresql/19/bin
 
