@@ -3,7 +3,7 @@
 # pg_stat_monitor, pgaudit, pg_repack and wal2json.
 # The digest is the family-wide one from kit/wolfi-base.digest; CI verifies its Chainguard signature
 # and kit-check fails a different pin. `apk upgrade` below still refreshes packages on every rebuild.
-ARG WOLFI_IMAGE=cgr.dev/chainguard/wolfi-base:latest@sha256:0832f44406b8c9adac5783a829e2cae1daa7a7f32f56e61135f13151995385fc
+ARG WOLFI_IMAGE=cgr.dev/chainguard/wolfi-base:latest@sha256:dc17cfca41dcfd5aad6efab3e3c74708112ceef2f53f08fb09c9e5db8cb55127
 
 # Sources compiled here; each sha256 is of the tarball at the URL in its build block. Update the
 # version and the sha256 in one commit.
